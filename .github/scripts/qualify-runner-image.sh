@@ -95,7 +95,7 @@ source_tree=$(git rev-parse 'HEAD^{tree}')
 bounded 15 git archive --format=tar --output="$owned/source.tar" "$source_commit"
 bounded 15 tar -xf "$owned/source.tar" -C "$owned/build-source"
 dockerfile="$owned/build-source/cmd/github-actions-runner-job/Dockerfile"
-[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == de4abb600bcfde35a28c996b2ebd5f811c1da6f84560a5cb81758fd536227d38 ]]
+[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == 4c66a8b61a4b0f28e8d65f0e7dd0eb4301f334e09b9881472c51211c4f7d8f1f ]]
 compiler=$(bounded 10 go env GOVERSION)
 # Match setup-go's preferred toolchain; the go directive remains the consumer minimum.
 expected_compiler=$(awk '
@@ -163,7 +163,7 @@ PY
 cat >"$owned/probe.sh" <<'PROBE'
 set -euo pipefail
 test "$(id -u)" -ne 0
-test "$(go version)" = 'go version go1.27.2 linux/amd64'
+test "$(go version)" = 'go version go1.27.4 linux/amd64'
 test "$(sha256sum /usr/local/bin/github-actions-runner-job | cut -d' ' -f1)" = "$1"
 if (: >/ci-readonly-check) 2>/dev/null; then echo "root write unexpectedly succeeded" >&2; exit 1; fi
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=

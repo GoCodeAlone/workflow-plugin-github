@@ -1,5 +1,3 @@
-FROM docker.io/library/golang:1.27.2-bookworm@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61 AS go-toolchain
-
 FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
 
 ARG TARGETARCH
@@ -9,6 +7,20 @@ ARG RUNNER_JOB_BINARY=dist/github-actions-runner-job-linux-${TARGETARCH}
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git tar gzip bash \
   && rm -rf /var/lib/apt/lists/*
+
+# Official Go release archives: https://go.dev/dl/?mode=json
+RUN set -eux; \
+  case "$TARGETARCH" in \
+    amd64) go_sha256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840" ;; \
+    arm64) go_sha256="3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92" ;; \
+    *) echo "unsupported Go SDK arch: $TARGETARCH" >&2; exit 1 ;; \
+  esac; \
+  test ! -e /usr/local/go; \
+  curl --fail --show-error --location --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 15 \
+    "https://go.dev/dl/go1.27.4.linux-${TARGETARCH}.tar.gz" -o /tmp/go-sdk.tar.gz; \
+  echo "${go_sha256}  /tmp/go-sdk.tar.gz" | sha256sum -c -; \
+  tar -xzf /tmp/go-sdk.tar.gz -C /usr/local; \
+  rm /tmp/go-sdk.tar.gz
 
 RUN set -eux; \
   runner_arch="${TARGETARCH}"; \
@@ -32,7 +44,6 @@ RUN set -eux; \
 COPY --chmod=0755 ${RUNNER_JOB_BINARY} /usr/local/bin/github-actions-runner-job
 COPY --chmod=0755 cmd/github-actions-runner-job/entrypoint.sh /usr/local/bin/github-actions-runner-job-entrypoint
 
-COPY --from=go-toolchain /usr/local/go/ /usr/local/go/
 ENV PATH="/usr/local/go/bin:${PATH}"
 
 USER runner
