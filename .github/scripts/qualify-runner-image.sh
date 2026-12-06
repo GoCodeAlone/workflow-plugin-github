@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # CI-only image qualification. No registration, publication, or runtime network.
 set -euo pipefail
-[[ "$(uname -sm)" == "Linux x86_64" ]] || { echo "Linux/amd64 required" >&2; exit 1; }
+case "$(uname -sm)" in
+  "Linux x86_64") arch=amd64 ;;
+  "Linux aarch64") arch=arm64 ;;
+  *) echo "unsupported qualification host" >&2; exit 1 ;;
+esac
+[[ "$#" -le 1 && "${1-$arch}" == "$arch" ]] || { echo "requested architecture does not match native host" >&2; exit 1; }
+platform="linux/$arch"
+readonly arch platform
 [[ -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]] || { echo "Local hosted Docker required" >&2; exit 1; }
 for tool in git go docker timeout python3 sha256sum tar; do command -v "$tool" >/dev/null; done
 : "${RUNNER_TEMP:?RUNNER_TEMP required}"
@@ -87,6 +94,9 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=0
 export GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=
 export CGO_ENABLED=0 GOMAXPROCS=2 GOMEMLIMIT=768MiB
 unset GH_TOKEN GITHUB_TOKEN RELEASES_TOKEN
+daemon_platform=$(bounded 15 docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+[[ "$daemon_platform" == "$platform" ]] || { echo "local Docker daemon does not match native platform" >&2; exit 1; }
+printf 'native_platform=%s daemon_platform=%s\n' "$platform" "$daemon_platform"
 git diff --quiet
 git diff --cached --quiet
 source_commit=$(git rev-parse HEAD)
@@ -107,23 +117,23 @@ expected_compiler=$(awk '
 printf 'source_commit=%s source_tree=%s compiler=%s\n' "$source_commit" "$source_tree" "$compiler"
 (
   cd "$owned/build-source"
-  GOOS=linux GOARCH=amd64 bounded 300 go build -mod=readonly -p=2 -buildvcs=false \
-    -o "$owned/context/dist/github-actions-runner-job-linux-amd64" ./cmd/github-actions-runner-job
+  GOOS=linux GOARCH="$arch" bounded 300 go build -mod=readonly -p=2 -buildvcs=false \
+    -o "$owned/context/dist/github-actions-runner-job-linux-$arch" ./cmd/github-actions-runner-job
 )
-binary_sha=$(sha256sum "$owned/context/dist/github-actions-runner-job-linux-amd64" | cut -d' ' -f1)
+binary_sha=$(sha256sum "$owned/context/dist/github-actions-runner-job-linux-$arch" | cut -d' ' -f1)
 printf 'runner_job_sha256=%s\n' "$binary_sha"
 cp "$dockerfile" "$owned/context/Dockerfile"
 cp "$owned/build-source/cmd/github-actions-runner-job/entrypoint.sh" "$owned/context/cmd/github-actions-runner-job/entrypoint.sh"
 # This closed context contains exactly three files: no .git, home, cache or token.
 [[ $(find "$owned/context" -type f | wc -l) -eq 3 ]]
 docker_started=1
-bounded 600 docker build --platform linux/amd64 --pull --iidfile "$owned/image.id" \
+bounded 600 docker build --platform "$platform" --pull --iidfile "$owned/image.id" \
   --label "$label" --label "org.opencontainers.image.revision=$source_commit" \
   --label "workflow.github.source-tree=$source_tree" --tag "$image" "$owned/context"
 build_complete=1
 image_id=$(cat "$owned/image.id")
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-[[ "$(bounded 15 docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image_id")" == "linux/amd64 runner" ]]
+[[ "$(bounded 15 docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image_id")" == "$platform runner" ]]
 printf 'local_image_id=%s\n' "$image_id"
 bounded 15 docker image inspect --format 'rootfs_layers={{json .RootFS.Layers}}' "$image_id"
 common=(--label "$label" --network none --read-only --cap-drop ALL
@@ -163,7 +173,12 @@ PY
 cat >"$owned/probe.sh" <<'PROBE'
 set -euo pipefail
 test "$(id -u)" -ne 0
-test "$(go version)" = 'go version go1.27.4 linux/amd64'
+case "$2:$(uname -sm)" in
+  "linux/amd64:Linux x86_64"|"linux/arm64:Linux aarch64") ;;
+  *) echo "image kernel does not match native platform" >&2; exit 1 ;;
+esac
+test "$(go version)" = "go version go1.27.4 $2"
+printf 'image_platform=%s sdk=%s\n' "$2" "$(go version)"
 test "$(sha256sum /usr/local/bin/github-actions-runner-job | cut -d' ' -f1)" = "$1"
 if (: >/ci-readonly-check) 2>/dev/null; then echo "root write unexpectedly succeeded" >&2; exit 1; fi
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
@@ -183,7 +198,7 @@ printf 'image Go version, source binary, non-root/read-only and success/failure 
 PROBE
 create_pending=1
 probe_id=$(bounded 30 docker create -i --name "$nonce-go" "${common[@]}" \
-  --entrypoint /bin/bash "$image_id" -s -- "$binary_sha")
+  --entrypoint /bin/bash "$image_id" -s -- "$binary_sha" "$platform")
 check_runtime "$probe_id"
 create_pending=0
 bounded 180 docker start --attach --interactive "$probe_id" <"$owned/probe.sh"

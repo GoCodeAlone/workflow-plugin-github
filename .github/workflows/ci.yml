@@ -29,6 +29,41 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         timeout-minutes: 25
         run: bash .github/scripts/qualify-runner-image.sh
+  runner-image-arm64:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare runner-job build cache
+        timeout-minutes: 10
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOFLAGS: ""
+          GOMAXPROCS: "2"
+          GOMEMLIMIT: 768MiB
+          GOPRIVATE: github.com/GoCodeAlone/*
+          GONOSUMCHECK: github.com/GoCodeAlone/*
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.RELEASES_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: |
+          test "$(uname -sm)" = "Linux aarch64"
+          go build -mod=readonly -p=2 -buildvcs=false -o /dev/null ./cmd/github-actions-runner-job
+      - name: Qualify unpublished native arm64 runner-job image
+        timeout-minutes: 25
+        run: bash .github/scripts/qualify-runner-image.sh arm64
   windows-provider-journal:
     runs-on: windows-latest
     permissions:

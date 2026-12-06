@@ -97,7 +97,7 @@ func TestRunnerImageSDKInstallAndQualificationContract(t *testing.T) {
 	if !strings.Contains(string(script), hashGuard) {
 		t.Error("image qualifier Dockerfile identity differs from the actual recipe")
 	}
-	if !strings.Contains(string(script), "test \"$(go version)\" = 'go version go1.27.4 linux/amd64'") {
+	if !strings.Contains(string(script), "test \"$(go version)\" = \"go version go1.27.4 $2\"") {
 		t.Error("real image probe must verify the new bundled SDK version")
 	}
 }
