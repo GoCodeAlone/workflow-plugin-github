@@ -2,6 +2,8 @@ module github.com/GoCodeAlone/workflow-plugin-github
 
 go 1.26.9
 
+toolchain go1.27.4
+
 require (
 	github.com/GoCodeAlone/workflow v0.86.0
 	github.com/GoCodeAlone/workflow-plugin-compute-core v0.8.3
