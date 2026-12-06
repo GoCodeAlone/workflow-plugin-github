@@ -97,7 +97,13 @@ bounded 15 tar -xf "$owned/source.tar" -C "$owned/build-source"
 dockerfile="$owned/build-source/cmd/github-actions-runner-job/Dockerfile"
 [[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == de4abb600bcfde35a28c996b2ebd5f811c1da6f84560a5cb81758fd536227d38 ]]
 compiler=$(bounded 10 go env GOVERSION)
-[[ "$compiler" == "go$(awk '$1=="go" {print $2}' "$owned/build-source/go.mod")" ]]
+# Match setup-go's preferred toolchain; the go directive remains the consumer minimum.
+expected_compiler=$(awk '
+  $1 == "go" { minimum = "go" $2 }
+  $1 == "toolchain" && $2 != "default" { preferred = $2 }
+  END { print (preferred != "" ? preferred : minimum) }
+' "$owned/build-source/go.mod")
+[[ "$compiler" == "$expected_compiler" ]]
 printf 'source_commit=%s source_tree=%s compiler=%s\n' "$source_commit" "$source_tree" "$compiler"
 (
   cd "$owned/build-source"
