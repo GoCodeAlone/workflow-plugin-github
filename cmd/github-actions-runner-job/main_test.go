@@ -212,6 +212,157 @@ func TestT915CommandRunsDynamicProviderEnvelopeThroughSidecarAndRunner(t *testin
 	}
 }
 
+// A successful GitHub conclusion is insufficient when a requested output is absent.
+// This uses only the existing local sidecar and synthetic runner harness.
+func TestT915CommandTerminalSuccessWithMissingOutputDoesNotEmitSuccess(t *testing.T) {
+	oldPoll := githubJobPollInterval
+	githubJobPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { githubJobPollInterval = oldPoll })
+
+	workspace := t.TempDir()
+	runnerDir := t.TempDir()
+	buildDir := filepath.Join(runnerDir, "_work", "workflow-compute", "workflow-compute", "build")
+	if err := os.MkdirAll(buildDir, 0o700); err != nil {
+		t.Fatal("prepare synthetic output directory")
+	}
+	// Keep runtime discovery away from installed Docker/Podman or other tools.
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil || !filepath.IsAbs(sleepPath) {
+		t.Fatal("absolute local sleep executable unavailable")
+	}
+	writeFunctionalRunnerListener(t, runnerDir)
+	binDir := filepath.Join(runnerDir, "bin")
+	if err := os.Symlink(sleepPath, filepath.Join(binDir, "sleep")); err != nil {
+		t.Fatal("prepare bounded synthetic runner helper")
+	}
+	script := strings.TrimSuffix(runnerWaitForDispatchScript(), "exit 0\n") +
+		"printf 'ordinary workload output\\n' > \"$GITHUB_ACTIONS_RUNNER_DIR/_work/workflow-compute/workflow-compute/build/result.txt\"\n" +
+		"printf 'done\\n' > \"$GITHUB_ACTIONS_RUNNER_JOB_TEST_DIR/run.finished\"\n"
+	writeExecutable(t, filepath.Join(runnerDir, "run.sh"), script)
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer provider-token" {
+			t.Error("synthetic provider authorization mismatch")
+			http.Error(w, "fixture refused", http.StatusForbidden)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/actions/orgs/GoCodeAlone/runners/jitconfig":
+			calls["jit"]++
+			writeAcceptedRunnerJIT(t, w, r, 42)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/actions/orgs/GoCodeAlone/runners/42/ack":
+			calls["ack"]++
+			writeAcceptedRunnerJITACK(t, w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/actions/orgs/GoCodeAlone/runners/42":
+			calls["online"]++
+			if !writeOnlineRunnerStatus(w, r) {
+				t.Error("synthetic runner readiness request incomplete")
+				http.Error(w, "fixture refused", http.StatusBadRequest)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/actions/repos/GoCodeAlone/workflow-compute/workflows/dogfood.yml/dispatches":
+			calls["dispatch"]++
+			if calls["ack"] != 1 || calls["online"] == 0 {
+				t.Error("synthetic dispatch preceded ownership/readiness")
+				http.Error(w, "fixture refused", http.StatusConflict)
+				return
+			}
+			markRunnerTestDispatch(t, workspace)
+			writeWorkflowDispatchResponse(w, 28449657934)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/actions/repos/GoCodeAlone/workflow-compute/actions/runs/28449657934/jobs":
+			calls["jobs"]++
+			// Observe the runner-created first output before reporting success.
+			if _, err := os.Stat(filepath.Join(workspace, "run.finished")); err != nil {
+				_, _ = w.Write([]byte(`{"jobs":[{"id":84308154551,"run_id":28449657934,"status":"in_progress","runner_id":42,"runner_name":"wfc-stg-ghp-linux-abcdef987249-543210f71ee4","labels":["self-hosted","linux","wfc-stg-ghp-linux-abcdef987249-543210f71ee4","wfc-ghp-stg","wfc-ghp-ephemeral"]}]}`))
+				return
+			}
+			calls["terminal"]++
+			_, _ = w.Write([]byte(`{"jobs":[{"id":84308154551,"run_id":28449657934,"status":"completed","conclusion":"success","runner_id":42,"runner_name":"wfc-stg-ghp-linux-abcdef987249-543210f71ee4","labels":["self-hosted","linux","wfc-stg-ghp-linux-abcdef987249-543210f71ee4","wfc-ghp-stg","wfc-ghp-ephemeral"]}]}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/actions/orgs/GoCodeAlone/runners/42":
+			calls["delete"]++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected synthetic sidecar request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "fixture refused", http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(sidecar.Close)
+	t.Chdir(workspace)
+	t.Setenv("PATH", binDir)
+	t.Setenv("COMPUTE_GITHUB_RUNNER_PROVIDER_URL", sidecar.URL)
+	t.Setenv("COMPUTE_GITHUB_RUNNER_PROVIDER_TOKEN", "provider-token")
+	t.Setenv("GITHUB_ACTIONS_RUNNER_DIR", runnerDir)
+	t.Setenv("GITHUB_ACTIONS_RUNNER_JOB_TEST_DIR", workspace)
+	setRunnerProcessEnvironmentExtras(t, "GITHUB_ACTIONS_RUNNER_JOB_TEST_DIR")
+
+	input := strings.NewReader(`{
+	  "protocol_version":"compute.v1alpha1",
+	  "task_id":"task-abcdef9876543210",
+	  "lease_id":"lease-1",
+	  "provider_config":{"plugin_id":"workflow-plugin-github","provider_id":"github-runner","contract_id":"github.runner_provider.v1","version":"v1.0.29","config_ref":"config://network-products/github-runner-dogfood/github-runner","config_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	  "operation":"ephemeral_runner_job",
+	  "input":{
+	    "mode":"dispatch_then_wait","environment":"stg","os":"linux",
+	    "worker_id":"worker-0123456789abcdef","task_id":"task-abcdef9876543210",
+	    "organization":"GoCodeAlone","repository":"GoCodeAlone/workflow-compute",
+	    "workflow":"dogfood.yml","ref":"main","runner_group":"ephemeral",
+	    "require_preflight":true,"timeout_seconds":10,
+	    "artifact_paths":["build/result.txt","build/missing-result.txt"]
+	  }
+	}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	err = runWithIOContext(ctx, nil, input, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), `open workload artifact "build/missing-result.txt"`) {
+		t.Fatal("required missing-output failure was not returned")
+	}
+	if stdout.Len() != 0 {
+		t.Fatal("failed output collection emitted semantic success")
+	}
+	if _, err := os.Stat(filepath.Join(workspace, workloadArtifactArchiveName)); !os.IsNotExist(err) {
+		t.Fatal("incomplete workload archive remains or its absence is uncertain")
+	}
+	if got := readFile(t, filepath.Join(buildDir, "result.txt")); got != "ordinary workload output\n" {
+		t.Fatal("synthetic runner output changed")
+	}
+	if _, err := os.Stat(filepath.Join(buildDir, "missing-result.txt")); !os.IsNotExist(err) {
+		t.Fatal("required missing-output fixture is not absent")
+	}
+
+	raw, readErr := os.ReadFile(filepath.Join(workspace, proofArtifactName))
+	if readErr != nil {
+		t.Fatal("diagnostic proof unavailable")
+	}
+	var proof internal.EphemeralRunnerJobResult
+	if json.Unmarshal(raw, &proof) != nil {
+		t.Fatal("diagnostic proof is not valid JSON")
+	}
+	if proof.TaskID != "task-abcdef9876543210" || proof.WorkerID != "worker-0123456789abcdef" ||
+		proof.RunnerID != 42 || proof.RunnerName != "wfc-stg-ghp-linux-abcdef987249-543210f71ee4" ||
+		proof.WorkflowRunID != 28449657934 || proof.WorkflowJobID != 84308154551 ||
+		proof.WorkflowJobStatus != "completed" || proof.WorkflowVerificationStatus != "verified" ||
+		proof.CleanupStatus != "removed" || len(proof.WorkloadArtifacts) != 0 ||
+		proof.RedactedError == "" || proof.RedactedError != err.Error() {
+		t.Fatal("diagnostic identity, failure or cleanup differed")
+	}
+	for _, secret := range []string{"provider-token", "encoded-jit-config", "ownership-token"} {
+		if bytes.Contains(raw, []byte(secret)) || strings.Contains(err.Error(), secret) ||
+			strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Fatal("synthetic credential material appeared in command diagnostics")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["jit"] != 1 || calls["ack"] != 1 || calls["online"] == 0 ||
+		calls["dispatch"] != 1 || calls["jobs"] == 0 || calls["terminal"] == 0 || calls["delete"] != 1 {
+		t.Fatal("exact owned runner lifecycle was not completed once")
+	}
+}
+
 func TestV918CommandPreservesRejectedJITPreflightAndCleansExactRunner(t *testing.T) {
 	workspace := t.TempDir()
 	var deleteCalls int
