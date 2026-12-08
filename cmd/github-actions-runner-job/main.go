@@ -1456,11 +1456,15 @@ func validateRunnerShutdown(err error, stopped bool) error {
 }
 
 func startCommand(ctx context.Context, path, dir string, args ...string) (*runningCommand, error) {
+	environment, err := runnerChildEnvironment(dir)
+	if err != nil {
+		return nil, err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(runCtx, path, args...)
 	configureRunnerProcessGroup(cmd)
 	cmd.Dir = dir
-	cmd.Env = runnerProcessEnvironment()
+	cmd.Env = environment
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
