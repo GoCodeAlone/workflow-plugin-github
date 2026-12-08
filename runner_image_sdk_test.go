@@ -61,6 +61,57 @@ func TestRunnerImageSDKArchitecturePins(t *testing.T) {
 	}
 }
 
+// Exercise the actual Actions Runner selector without fetching or executing it.
+func TestRunnerImageActionsRunnerArchitecturePins(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the image architecture selector is a POSIX shell block")
+	}
+	data, err := os.ReadFile("cmd/github-actions-runner-job/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(data)
+	const version = "ARG ACTIONS_RUNNER_VERSION=2.338.2\n"
+	if strings.Count(source, "ARG ACTIONS_RUNNER_VERSION=") != 1 || !strings.Contains(source, version) {
+		t.Fatal("Actions Runner version must match the reviewed official release")
+	}
+	const start = "runner_arch=\"${TARGETARCH}\";"
+	begin := strings.Index(source, start)
+	if begin < 0 || strings.Count(source, start) != 1 {
+		t.Fatal("missing unique Actions Runner architecture selector")
+	}
+	finish := strings.Index(source[begin:], "esac;")
+	if finish < 0 {
+		t.Fatal("unterminated Actions Runner architecture selector")
+	}
+	selector := strings.ReplaceAll(source[begin:begin+finish+len("esac;")], "\\\n", "")
+	for _, tc := range []struct{ arch, want string }{
+		{"amd64", "x64 baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"},
+		{"arm64", "arm64 670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"},
+		{"unsupported", ""},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", "set -eu\nTARGETARCH=$1\n"+selector+"\nprintf '%s %s' \"$runner_arch\" \"$runner_sha256\"", "runner-selector-test", tc.arch)
+			cmd.Env = append(os.Environ(), "ENV=/dev/null", "LC_ALL=C")
+			got, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatal(ctx.Err())
+			}
+			if tc.want == "" {
+				if err == nil {
+					t.Fatal("unsupported Actions Runner architecture accepted")
+				}
+				return
+			}
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("Actions Runner archive selection: %q, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunnerImageSDKInstallAndQualificationContract(t *testing.T) {
 	data, err := os.ReadFile("cmd/github-actions-runner-job/Dockerfile")
 	if err != nil {
@@ -74,8 +125,8 @@ func TestRunnerImageSDKInstallAndQualificationContract(t *testing.T) {
 		"rm /tmp/go-sdk.tar.gz",
 		"ENV PATH=\"/usr/local/go/bin:${PATH}\"",
 		"USER runner",
-		"x64) runner_sha256=\"18f8f68ed1892854ff2ab1bab4fcaa2f5abeedc98093b6cb13638991725cab74\"",
-		"arm64) runner_sha256=\"69ac7e5692f877189e7dddf4a1bb16cbbd6425568cd69a0359895fac48b9ad3b\"",
+		"x64) runner_sha256=\"baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40\"",
+		"arm64) runner_sha256=\"670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945\"",
 	} {
 		if !strings.Contains(dockerfile, want) {
 			t.Errorf("SDK recipe or preserved runner contract missing %q", want)

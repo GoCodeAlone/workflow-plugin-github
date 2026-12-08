@@ -105,7 +105,7 @@ source_tree=$(git rev-parse 'HEAD^{tree}')
 bounded 15 git archive --format=tar --output="$owned/source.tar" "$source_commit"
 bounded 15 tar -xf "$owned/source.tar" -C "$owned/build-source"
 dockerfile="$owned/build-source/cmd/github-actions-runner-job/Dockerfile"
-[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == 4c66a8b61a4b0f28e8d65f0e7dd0eb4301f334e09b9881472c51211c4f7d8f1f ]]
+[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == 72ab7e71c4c892b0bca90a3a37dadd6227c1930991550362aa66889ecc9ab217 ]]
 compiler=$(bounded 10 go env GOVERSION)
 # Match setup-go's preferred toolchain; the go directive remains the consumer minimum.
 expected_compiler=$(awk '
