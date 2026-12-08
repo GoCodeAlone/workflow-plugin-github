@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
 
 ARG TARGETARCH
-ARG ACTIONS_RUNNER_VERSION=2.333.1
+ARG ACTIONS_RUNNER_VERSION=2.338.2
 ARG RUNNER_JOB_BINARY=dist/github-actions-runner-job-linux-${TARGETARCH}
 
 RUN apt-get update \
@@ -26,8 +26,8 @@ RUN set -eux; \
   runner_arch="${TARGETARCH}"; \
   if [ "$runner_arch" = "amd64" ]; then runner_arch="x64"; fi; \
   case "$runner_arch" in \
-    x64) runner_sha256="18f8f68ed1892854ff2ab1bab4fcaa2f5abeedc98093b6cb13638991725cab74" ;; \
-    arm64) runner_sha256="69ac7e5692f877189e7dddf4a1bb16cbbd6425568cd69a0359895fac48b9ad3b" ;; \
+    x64) runner_sha256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40" ;; \
+    arm64) runner_sha256="670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945" ;; \
     *) echo "unsupported actions runner arch: $runner_arch" >&2; exit 1 ;; \
   esac; \
   mkdir -p /opt/actions-runner; \
