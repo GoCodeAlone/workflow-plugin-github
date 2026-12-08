@@ -17,10 +17,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Install wfctl v0.87.0
+      - name: Install wfctl v0.74.6
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
-          WFCTL_VERSION: v0.87.0
+          WFCTL_VERSION: v0.74.6
         run: |
           set -euo pipefail
           runner_arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
