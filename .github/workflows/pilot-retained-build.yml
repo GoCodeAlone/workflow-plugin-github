@@ -240,7 +240,46 @@ jobs:
             "$GITHUB_WORKSPACE/source" "$SAME_RUN_CUSTODY" "$transfer_dir" \
             "$bundle_sha" "$qualification_sha" "$WORKFLOW_SOURCE_SHA" "$GITHUB_RUN_ID" \
             2>/dev/null | head -c 16385 > "$summary"; then
-            printf '%s\n' 'same-run transfer inspection refused' >&2
+            python3 - "$summary" <<'PY_REFUSAL'
+          import json, pathlib, sys
+          record = {"phase": "unavailable", "reason": "diagnostic-unavailable"}
+          try:
+              phases = frozenset("""
+              startup verifier binding resources source receipts tools modules archive version
+              plugin-metadata provider-metadata runner-metadata oci-verify oci-inspect transfer
+              """.split())
+              reasons = frozenset("""
+              check-refused invalid-arguments verifier-identity disk-budget compiler-version
+              tool-timeout tool-output-limit tool-failed source-identity source-dirty
+              receipt-mismatch run-binding archive-format module-not-approved module-replacement
+              module-checksum build-setting oci-history oci-environment oci-config malformed-json
+              missing-input-or-tool io-denied io-error malformed-input unexpected-error
+              """.split())
+              def unique(pairs):
+                  result = {}
+                  for key, item in pairs:
+                      if key in result:
+                          raise ValueError("refused")
+                      result[key] = item
+                  return result
+              path = pathlib.Path(sys.argv[1])
+              if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 4096:
+                  raise ValueError("refused")
+              with path.open("rb") as stream:
+                  data = stream.read(4097)
+              if not 0 < len(data) <= 4096:
+                  raise ValueError("refused")
+              value = json.loads(data, object_pairs_hook=unique)
+              if (not isinstance(value, dict) or set(value) != {"scope", "phase", "reason"} or
+                      value["scope"] != "pilot-transfer-refusal/v1" or
+                      value["phase"] not in phases or value["reason"] not in reasons):
+                  raise ValueError("refused")
+              record = value
+          except Exception:
+              pass
+          print("same-run transfer inspection refused phase=" + record["phase"] +
+                " reason=" + record["reason"], file=sys.stderr)
+          PY_REFUSAL
             exit 1
           fi
           python3 - "$summary" "$transfer_dir" "$bundle_sha" "$qualification_sha" <<'PY'

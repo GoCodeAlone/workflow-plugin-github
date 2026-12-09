@@ -55,9 +55,74 @@ PUBLIC_ENV = {
     "GITHUB_ACTIONS_RUNNER_DIR": "/workspace/.github-actions-runner",
 }
 
+PHASES = frozenset("""
+startup verifier binding resources source receipts tools modules archive version
+plugin-metadata provider-metadata runner-metadata oci-verify oci-inspect transfer
+""".split())
+REASONS = frozenset("""
+check-refused invalid-arguments verifier-identity disk-budget compiler-version
+tool-timeout tool-output-limit tool-failed source-identity source-dirty
+receipt-mismatch run-binding archive-format module-not-approved module-replacement
+module-checksum build-setting oci-history oci-environment oci-config malformed-json
+missing-input-or-tool io-denied io-error malformed-input unexpected-error
+""".split())
+CHECK_CODES = {
+    "arguments": "invalid-arguments", "verifier identity": "verifier-identity",
+    "disk headroom": "disk-budget", "copy disk budget": "disk-budget",
+    "metadata compiler": "compiler-version", "embedded compiler": "compiler-version",
+    "metadata tool timeout": "tool-timeout", "metadata output size": "tool-output-limit",
+    "metadata tool failed": "tool-failed", "source identity": "source-identity",
+    "source tree": "source-identity", "dirty source": "source-dirty",
+    "receipt changed": "receipt-mismatch", "archive receipt changed": "receipt-mismatch",
+    "primary archive changed": "receipt-mismatch", "binary receipt differs": "receipt-mismatch",
+    "OCI receipt differs": "receipt-mismatch", "receipt source": "receipt-mismatch",
+    "receipt run binding": "run-binding", "qualification identity": "run-binding",
+    "run binding": "run-binding", "unsupported archive header extension": "archive-format",
+    "unknown module or version": "module-not-approved", "module replacement": "module-replacement",
+    "module checksum": "module-checksum", "unknown or duplicate build setting": "build-setting",
+    "private or malformed OCI history": "oci-history", "unknown OCI history author": "oci-history",
+    "unknown OCI history comment": "oci-history", "unknown OCI history field": "oci-history",
+    "private or unknown OCI environment": "oci-environment", "OCI environment": "oci-environment",
+    "unknown OCI runtime field": "oci-config", "unexpected OCI runtime configuration": "oci-config",
+    "private OCI base label": "oci-config",
+}
+_PHASE = "startup"
+
+class Refusal(ValueError):
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code = code
+
+def phase(name):
+    global _PHASE
+    _PHASE = name
+
+def refusal_record(error):
+    if isinstance(error, Refusal):
+        code = error.code
+    elif isinstance(error, json.JSONDecodeError):
+        code = "malformed-json"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        code = "tool-timeout"
+    elif isinstance(error, FileNotFoundError):
+        code = "missing-input-or-tool"
+    elif isinstance(error, PermissionError):
+        code = "io-denied"
+    elif isinstance(error, OSError):
+        code = "io-error"
+    elif isinstance(error, (TypeError, KeyError, UnicodeError)):
+        code = "malformed-input"
+    elif isinstance(error, ValueError):
+        code = "check-refused"
+    else:
+        code = "unexpected-error"
+    return {"scope": "pilot-transfer-refusal/v1",
+            "phase": _PHASE if isinstance(_PHASE, str) and _PHASE in PHASES else "startup",
+            "reason": code if isinstance(code, str) and code in REASONS else "unexpected-error"}
+
 def need(ok, reason):
     if not ok:
-        raise ValueError(reason)
+        raise Refusal(CHECK_CODES.get(reason, "check-refused"), reason)
 
 def regular(path, limit=2 ** 31 - 1):
     path = pathlib.Path(path)
@@ -341,7 +406,9 @@ def oci_inventory(path, config_digest, m):
             "label_keys": sorted(labels), "history": result, "raw_values": "withheld"}
 
 def assemble(source, custody, output, bundle_sha, qualification_sha, controller, run_id):
+    phase("verifier")
     m = library()
+    phase("binding")
     need(HEX.fullmatch(bundle_sha) and HEX.fullmatch(qualification_sha), "receipt digests")
     need(re.fullmatch(r"[0-9a-f]{40}", controller) and re.fullmatch(r"[1-9][0-9]{0,19}", run_id),
          "run binding")
@@ -354,8 +421,11 @@ def assemble(source, custody, output, bundle_sha, qualification_sha, controller,
          "output overlaps inputs or checkout")
     need(custody.is_dir() and not custody.is_symlink() and not output.exists() and not output.is_symlink(),
          "custody or output directory")
+    phase("resources")
     need(shutil.disk_usage(output.parent).free >= 8 << 30, "disk headroom")
+    phase("source")
     source_ok(source, m)
+    phase("receipts")
     bundle_bytes, qualification_bytes = read(custody / "pilot-bundle.json"), read(custody / "qualification.json")
     need(hashlib.sha256(bundle_bytes).hexdigest() == bundle_sha and
          hashlib.sha256(qualification_bytes).hexdigest() == qualification_sha, "receipt changed")
@@ -401,32 +471,46 @@ def assemble(source, custody, output, bundle_sha, qualification_sha, controller,
          qualification.get("release_or_registry_publication") is False, "receipt run binding")
     primary = regular(custody / PRIMARY)
     image = regular(custody / IMAGE)
+    phase("resources")
     required_free = 2 * (primary.stat().st_size + image.stat().st_size) + 3 * (256 << 20) + (2 << 30) + (1 << 30)
     need(shutil.disk_usage(output.parent).free >= max(8 << 30, required_free), "copy disk budget")
+    phase("receipts")
     archive_sha = bundle.get("archives", {}).get(PRIMARY)
     need(isinstance(archive_sha, str) and HEX.fullmatch(archive_sha) and m.digest(primary) == archive_sha,
          "primary archive changed")
+    phase("tools")
     need(quiet(["go", "version"]).strip() == b"go version go1.27.4 linux/amd64", "metadata compiler")
+    phase("modules")
     approved, sums = approved_modules(source)
     with tempfile.TemporaryDirectory(prefix="pilot-transfer-review-", dir=output.parent) as temp:
         temporary = pathlib.Path(temp)
+        phase("archive")
         members, binaries, version = archive_inventory(primary, temporary, source, m)
+        phase("version")
         public_version(source, version)
         inventories = {}
         for name, path in binaries.items():
+            phase({"workflow-plugin-github": "plugin-metadata",
+                   "github-runner-provider": "provider-metadata",
+                   "github-actions-runner-job": "runner-metadata"}[name])
             inventories[name] = build_info(name, path, approved, sums, m)
+        phase("receipts")
         for name in ("github-runner-provider", "github-actions-runner-job"):
             expected = bundle.get("pilot_binaries", {}).get(name)
             need(expected == {"sha256": m.digest(binaries[name]), "bytes": binaries[name].stat().st_size},
                  "binary receipt differs")
+        phase("oci-verify")
         actual = m.verify_oci(image, {
             "usr/local/bin/github-actions-runner-job": m.digest(binaries["github-actions-runner-job"]),
             "usr/local/bin/github-actions-runner-job-entrypoint":
                 hashlib.sha256(read(source / "cmd/github-actions-runner-job/entrypoint.sh")).hexdigest()},
             archive_sha)
         need(actual == bundle.get("oci") == qualification.get("oci"), "OCI receipt differs")
+        phase("oci-inspect")
         inspection = oci_inventory(image, actual["config_digest"], m)
+        phase("source")
         source_ok(source, m)
+        phase("transfer")
         manifest = {
             "schema": "pilot-local-transfer-review/v1", "source_commit": m.SOURCE, "source_tree": m.TREE,
             "run": {"controller": controller, "id": run_id, "attempt": 1},
@@ -459,7 +543,9 @@ def assemble(source, custody, output, bundle_sha, qualification_sha, controller,
             stream.write("".join(m.digest(staging / name) + "  " + name + "\n" for name in names))
         need({p.name for p in staging.iterdir()} == {PRIMARY, IMAGE, "transfer-review.json", "checksums.txt"},
              "transfer set")
+        phase("source")
         source_ok(source, m)
+        phase("transfer")
         expected_transfer = {PRIMARY: archive_sha, IMAGE: actual["export_sha256"],
                              "transfer-review.json": m.digest(staging / "transfer-review.json"),
                              "checksums.txt": m.digest(staging / "checksums.txt")}
@@ -487,7 +573,7 @@ if __name__ == "__main__":
     try:
         need(len(sys.argv) == 8, "arguments")
         print(json.dumps(assemble(*sys.argv[1:]), sort_keys=True))
-    except Exception:
-        # Do not echo tool stderr, paths, malformed input, or credential-like data.
-        print("transfer review refused", file=sys.stderr)
+    except Exception as error:
+        # Only fixed enums reach stdout; exception text and tool stderr never do.
+        print(json.dumps(refusal_record(error), sort_keys=True))
         raise SystemExit(1)
