@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -418,6 +419,9 @@ func newSidecarClientFromEnv() (*providerSidecarClient, error) {
 }
 
 func providerSidecarHTTPClient(parsedURL *url.URL) (*http.Client, error) {
+	if capturedAuthorityConfigured() {
+		return pilotExclusiveCAClient(parsedURL)
+	}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -462,19 +466,25 @@ func providerCertificatePool(caPEM []byte, loadSystemRoots func() (*x509.CertPoo
 func (c *providerSidecarClient) orgJITConfig(ctx context.Context, req internal.EphemeralRunnerJobRequest, spec internal.EphemeralRunnerJobSpec) (internal.GitHubRunnerJITRegistration, error) {
 	requestPath := "/v1/actions/orgs/" + url.PathEscape(req.Organization) + "/runners/jitconfig"
 	body := struct {
-		Repository  string   `json:"repository"`
-		Workflow    string   `json:"workflow"`
-		Ref         string   `json:"ref"`
-		RunnerName  string   `json:"runner_name"`
-		RunnerGroup string   `json:"runner_group"`
-		Labels      []string `json:"labels"`
+		Repository            string   `json:"repository"`
+		Workflow              string   `json:"workflow"`
+		ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
+		ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
+		ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
+		Ref                   string   `json:"ref"`
+		RunnerName            string   `json:"runner_name"`
+		RunnerGroup           string   `json:"runner_group"`
+		Labels                []string `json:"labels"`
 	}{
-		Repository:  req.Repository,
-		Workflow:    req.Workflow,
-		Ref:         req.Ref,
-		RunnerName:  spec.RunnerName,
-		RunnerGroup: spec.RunnerGroup,
-		Labels:      append([]string(nil), spec.Labels...),
+		Repository:            req.Repository,
+		Workflow:              req.Workflow,
+		ExpectedHeadSHA:       req.ExpectedHeadSHA,
+		ExpectedRunnerGroupID: req.ExpectedRunnerGroupID,
+		ExpectedRepositoryID:  req.ExpectedRepositoryID,
+		Ref:                   req.Ref,
+		RunnerName:            spec.RunnerName,
+		RunnerGroup:           spec.RunnerGroup,
+		Labels:                append([]string(nil), spec.Labels...),
 	}
 	var out internal.GitHubRunnerJITRegistration
 	if err := c.do(ctx, http.MethodPost, requestPath, body, http.StatusCreated, &out); err != nil {
@@ -551,11 +561,17 @@ func (c *providerSidecarClient) dispatchWorkflow(ctx context.Context, repository
 }
 
 func (c *providerSidecarClient) workflowRunJobs(ctx context.Context, repository string, runID int64) ([]internal.GitHubWorkflowJob, error) {
+	return c.workflowAttemptJobs(ctx, repository, runID, 0)
+}
+func (c *providerSidecarClient) workflowAttemptJobs(ctx context.Context, repository string, runID, attempt int64) ([]internal.GitHubWorkflowJob, error) {
 	owner, repo, err := splitRepository(repository)
 	if err != nil {
 		return nil, err
 	}
 	path := fmt.Sprintf("/v1/actions/repos/%s/%s/actions/runs/%d/jobs", url.PathEscape(owner), url.PathEscape(repo), runID)
+	if attempt != 0 {
+		path += "?expected_run_attempt=" + strconv.FormatInt(attempt, 10)
+	}
 	var out struct {
 		Jobs []internal.GitHubWorkflowJob `json:"jobs"`
 	}
@@ -566,11 +582,18 @@ func (c *providerSidecarClient) workflowRunJobs(ctx context.Context, repository 
 }
 
 func (c *providerSidecarClient) workflowRun(ctx context.Context, repository string, runID int64) (internal.GitHubWorkflowRun, error) {
+	return c.workflowRunWithAttempt(ctx, repository, runID, false)
+}
+
+func (c *providerSidecarClient) workflowRunWithAttempt(ctx context.Context, repository string, runID int64, includeAttempt bool) (internal.GitHubWorkflowRun, error) {
 	owner, repo, err := splitRepository(repository)
 	if err != nil {
 		return internal.GitHubWorkflowRun{}, err
 	}
 	path := fmt.Sprintf("/v1/actions/repos/%s/%s/actions/runs/%d", url.PathEscape(owner), url.PathEscape(repo), runID)
+	if includeAttempt {
+		path += "?include_attempt=true"
+	}
 	var out internal.GitHubWorkflowRun
 	if err := c.do(ctx, http.MethodGet, path, nil, http.StatusOK, &out); err != nil {
 		return internal.GitHubWorkflowRun{}, err
@@ -635,6 +658,7 @@ func (c *providerSidecarClient) do(ctx context.Context, method, path string, bod
 }
 
 type runnerDriver struct {
+	capturedProof              *capturedPreJITProof
 	req                        internal.EphemeralRunnerJobRequest
 	sidecar                    *providerSidecarClient
 	runnerDir                  string
@@ -655,6 +679,8 @@ func newRunnerDriver(req internal.EphemeralRunnerJobRequest, sidecar *providerSi
 }
 
 func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.EphemeralRunnerJobMode, spec internal.EphemeralRunnerJobSpec) (result internal.EphemeralRunnerJobResult, returnErr error) {
+	d.capturedProof = nil
+	defer func() { d.capturedProof = nil }()
 	switch mode {
 	case internal.EphemeralRunnerJobModeDispatchThenWait, internal.EphemeralRunnerJobModeAttachToQueued:
 	default:
@@ -686,9 +712,15 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 		RunnerName: spec.RunnerName,
 		Labels:     append([]string(nil), spec.Labels...),
 	}
+	if err := d.strictPilotBeforeJIT(ctx, mode, spec); err != nil {
+		return result, err
+	}
 	registration, err := d.sidecar.orgJITConfig(ctx, d.req, spec)
 	if err != nil {
 		return result, fmt.Errorf("acquire organization runner JIT config: %w", err)
+	}
+	if d.capturedProof != nil {
+		d.capturedProof.registrationID = registration.RunnerID
 	}
 	result.RunnerID = registration.RunnerID
 	result.CleanupStatus = "pending"
@@ -699,9 +731,12 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 	if err := d.sidecar.acknowledgeOrgJIT(ctx, d.req.Organization, registration.RunnerID, registration.OwnershipToken); err != nil {
 		return result, redactRunnerCredentialError(err, registration.OwnershipToken)
 	}
+	if d.capturedProof != nil {
+		d.capturedProof.acknowledged = true
+	}
 	registration.OwnershipToken = ""
 	if mode == internal.EphemeralRunnerJobModeAttachToQueued {
-		if err := d.validateQueuedAttachedGitHubJob(ctx, spec, registration.Preflight.ResolvedWorkflowPath, registration.Preflight.ResolvedRefSHA); err != nil {
+		if err := d.validateAcknowledgedAttached(ctx, spec, registration); err != nil {
 			return result, err
 		}
 		d.workflowVerificationStatus = "verified"
@@ -763,6 +798,9 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 }
 
 func validateJITPreflight(req internal.EphemeralRunnerJobRequest, spec internal.EphemeralRunnerJobSpec, preflight *internal.GitHubRunnerProviderPreflight) error {
+	if req.ExpectedHeadSHA != "" && (preflight == nil || preflight.RunnerGroupID != req.ExpectedRunnerGroupID || preflight.ResolvedRefSHA != req.ExpectedHeadSHA || preflight.ExistingLabelsTruncated || preflight.ResolvedWorkflowPath != ".github/workflows/"+strings.TrimPrefix(req.Workflow, ".github/workflows/")) {
+		return errors.New("strict JIT preflight revision mismatch")
+	}
 	if preflight == nil ||
 		!strings.EqualFold(strings.TrimSpace(preflight.Organization), strings.TrimSpace(req.Organization)) ||
 		strings.TrimSpace(preflight.RunnerGroup) != strings.TrimSpace(spec.RunnerGroup) ||
@@ -1220,14 +1258,32 @@ func (d *runnerDriver) resolveGitHubJobConclusion(ctx context.Context, runID int
 }
 
 func (d *runnerDriver) validateQueuedAttachedGitHubJob(ctx context.Context, spec internal.EphemeralRunnerJobSpec, resolvedWorkflowPath, resolvedRefSHA string) error {
-	run, err := d.sidecar.workflowRun(ctx, d.req.Repository, d.req.WorkflowRunID)
+	return d.validateQueuedAttachedWithEvidence(ctx, spec, resolvedWorkflowPath, resolvedRefSHA, false)
+}
+
+func (d *runnerDriver) validateQueuedAttachedWithEvidence(ctx context.Context, spec internal.EphemeralRunnerJobSpec, resolvedWorkflowPath, resolvedRefSHA string, postCaptured bool) error {
+	run, err := d.sidecar.workflowRunWithAttempt(ctx, d.req.Repository, d.req.WorkflowRunID, d.req.ExpectedHeadSHA != "")
 	if err != nil {
 		return fmt.Errorf("get queued GitHub workflow run: %w", err)
+	}
+	if d.req.ExpectedHeadSHA != "" {
+		captured := postCaptured
+		if !postCaptured {
+			var proofErr error
+			captured, proofErr = d.capturedAuthorityBeforeAttach(ctx)
+			if proofErr != nil {
+				return proofErr
+			}
+		}
+		canonicalPath := run.Path == ".github/workflows/"+strings.TrimPrefix(d.req.Workflow, ".github/workflows/")+"@refs/heads/main"
+		if (!canonicalPath && !captured) || run.ID != d.req.WorkflowRunID || run.RunAttempt != d.req.ExpectedRunAttempt || run.HeadBranch != "main" || run.HeadSHA != d.req.ExpectedHeadSHA {
+			return errors.New("strict attached run identity mismatch")
+		}
 	}
 	if err := validateAttachedWorkflowRun(run, resolvedWorkflowPath, d.req.Ref, resolvedRefSHA); err != nil {
 		return err
 	}
-	jobs, err := d.sidecar.workflowRunJobs(ctx, d.req.Repository, d.req.WorkflowRunID)
+	jobs, err := d.sidecar.workflowAttemptJobs(ctx, d.req.Repository, d.req.WorkflowRunID, d.req.ExpectedRunAttempt)
 	if err != nil {
 		return fmt.Errorf("list queued GitHub workflow job: %w", err)
 	}
@@ -1235,11 +1291,14 @@ func (d *runnerDriver) validateQueuedAttachedGitHubJob(ctx context.Context, spec
 		if job.ID != d.req.WorkflowJobID {
 			continue
 		}
+		if d.req.ExpectedHeadSHA != "" && job.RunID != d.req.WorkflowRunID {
+			return errors.New("strict attached job run identity mismatch")
+		}
 		if job.RunID != 0 && job.RunID != d.req.WorkflowRunID {
 			return fmt.Errorf("queued GitHub workflow job run_id %d does not match requested run_id %d", job.RunID, d.req.WorkflowRunID)
 		}
 		status := strings.ToLower(strings.TrimSpace(job.Status))
-		if status != "queued" && status != "waiting" {
+		if (status != "queued" && status != "waiting") || (capturedAuthorityConfigured() && status != "queued") {
 			return fmt.Errorf("GitHub workflow job %d must be queued before attach, status=%q", job.ID, job.Status)
 		}
 		if strings.TrimSpace(job.RunnerName) != "" || job.RunnerID != 0 {

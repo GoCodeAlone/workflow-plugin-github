@@ -98,13 +98,16 @@ type GitHubRunnerJITRegistration struct {
 }
 
 type GitHubRunnerProviderPreflightRequest struct {
-	Organization string
-	Repository   string
-	Workflow     string
-	Ref          string
-	RunnerName   string
-	RunnerGroup  string
-	Labels       []string
+	ExpectedRunnerGroupID int64
+	ExpectedRepositoryID  int64
+	ExpectedHeadSHA       string
+	Organization          string
+	Repository            string
+	Workflow              string
+	Ref                   string
+	RunnerName            string
+	RunnerGroup           string
+	Labels                []string
 }
 
 type GitHubRunnerProviderPreflight struct {
@@ -123,16 +126,27 @@ type GitHubRunnerProviderPreflight struct {
 	SelfHostedAllowed       bool     `json:"self_hosted_allowed"`
 }
 
+type GitHubRunIdentity struct {
+	ID int64 `json:"id"`
+}
+
 type GitHubWorkflowRun struct {
-	ID         int64  `json:"id"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	Path       string `json:"path,omitempty"`
-	HeadBranch string `json:"head_branch,omitempty"`
-	HeadSHA    string `json:"head_sha,omitempty"`
-	HTMLURL    string `json:"html_url,omitempty"`
-	CreatedAt  string `json:"created_at,omitempty"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
+	Repository      GitHubRunIdentity `json:"repository,omitzero"`
+	HeadRepository  GitHubRunIdentity `json:"head_repository,omitzero"`
+	WorkflowID      int64             `json:"workflow_id,omitempty"`
+	Event           string            `json:"event,omitempty"`
+	Actor           GitHubRunIdentity `json:"actor,omitzero"`
+	TriggeringActor GitHubRunIdentity `json:"triggering_actor,omitzero"`
+	RunAttempt      int64             `json:"run_attempt,omitempty"`
+	ID              int64             `json:"id"`
+	Status          string            `json:"status"`
+	Conclusion      string            `json:"conclusion,omitempty"`
+	Path            string            `json:"path,omitempty"`
+	HeadBranch      string            `json:"head_branch,omitempty"`
+	HeadSHA         string            `json:"head_sha,omitempty"`
+	HTMLURL         string            `json:"html_url,omitempty"`
+	CreatedAt       string            `json:"created_at,omitempty"`
+	UpdatedAt       string            `json:"updated_at,omitempty"`
 }
 
 type GitHubWorkflowDispatch struct {
@@ -149,6 +163,8 @@ type githubWorkflowDispatchRequest struct {
 }
 
 type GitHubWorkflowJob struct {
+	HeadSHA         string   `json:"head_sha,omitempty"`
+	HeadBranch      string   `json:"head_branch,omitempty"`
 	ID              int64    `json:"id"`
 	RunID           int64    `json:"run_id,omitempty"`
 	Status          string   `json:"status"`
@@ -310,6 +326,23 @@ func (c *httpGitHubRunnerClient) GetOrgRunner(ctx context.Context, organization 
 }
 
 func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRunnerProviderPreflightRequest, token string) (GitHubRunnerProviderPreflight, error) {
+	if req.ExpectedHeadSHA == "" && (req.ExpectedRunnerGroupID != 0 || req.ExpectedRepositoryID != 0) {
+		return GitHubRunnerProviderPreflight{}, errors.New("incomplete strict identity")
+	}
+	if req.ExpectedHeadSHA != "" {
+		if err := ValidateStrictPilotRevision(req.Ref, req.ExpectedHeadSHA); err != nil {
+			return GitHubRunnerProviderPreflight{}, err
+		}
+		if req.ExpectedRunnerGroupID <= 0 || req.ExpectedRepositoryID <= 0 {
+			return GitHubRunnerProviderPreflight{}, errors.New("strict immutable identities are required")
+		}
+		if err := c.verifyStrictPilotGroup(ctx, req, token); err != nil {
+			return GitHubRunnerProviderPreflight{}, err
+		}
+		if req.Repository == "" || req.Workflow == "" || req.RunnerGroup == "" {
+			return GitHubRunnerProviderPreflight{}, errors.New("strict preflight identity is required")
+		}
+	}
 	repositoryName := ""
 	resolvedWorkflowPath := ""
 	resolvedRefSHA := ""
@@ -370,6 +403,11 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 		}
 		actionsEnabled = actionsEnabled && repositoryPermissions.Enabled
 		if strings.TrimSpace(req.Workflow) != "" && strings.TrimSpace(req.Ref) != "" {
+			if req.ExpectedHeadSHA != "" {
+				if err := c.verifyStrictPilotRef(ctx, owner, repo, req.Ref, req.ExpectedHeadSHA, token); err != nil {
+					return GitHubRunnerProviderPreflight{}, err
+				}
+			}
 			workflowPath, resolvedSHA, workflowAndRefAllowed, err := c.workflowAndRefAllowed(ctx, owner, repo, req.Workflow, req.Ref, token)
 			if err != nil {
 				return GitHubRunnerProviderPreflight{}, err
@@ -377,6 +415,14 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 			actionsEnabled = actionsEnabled && workflowAndRefAllowed
 			resolvedWorkflowPath = workflowPath
 			resolvedRefSHA = resolvedSHA
+			if req.ExpectedHeadSHA != "" {
+				if !workflowAndRefAllowed || resolvedSHA != req.ExpectedHeadSHA {
+					return GitHubRunnerProviderPreflight{}, errors.New("strict preflight revision drift")
+				}
+				if err := c.verifyStrictPilotRef(ctx, owner, repo, req.Ref, req.ExpectedHeadSHA, token); err != nil {
+					return GitHubRunnerProviderPreflight{}, err
+				}
+			}
 		}
 	}
 	selfHostedEndpoint := fmt.Sprintf("%s/orgs/%s/actions/permissions/self-hosted-runners", c.baseURL, url.PathEscape(req.Organization))
@@ -421,6 +467,7 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 	}
 	runnerGroupEndpoint := fmt.Sprintf("%s/orgs/%s/actions/runner-groups?%s", c.baseURL, url.PathEscape(req.Organization), runnerGroupQuery.Encode())
 	runnerGroupAllowed := false
+	strictGroupMatches := 0
 	var runnerGroupID int64
 	var runnerGroupPagination githubPaginationGuard
 	for runnerGroupEndpoint != "" {
@@ -443,6 +490,12 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 			if !strings.EqualFold(group.Name, req.RunnerGroup) {
 				continue
 			}
+			if req.ExpectedHeadSHA != "" {
+				strictGroupMatches++
+				if !group.RestrictedToWorkflows {
+					continue
+				}
+			}
 			if !group.RestrictedToWorkflows {
 				runnerGroupAllowed = true
 				runnerGroupID = group.ID
@@ -463,6 +516,9 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 		}
 	}
 
+	if req.ExpectedHeadSHA != "" && (strictGroupMatches != 1 || !runnerGroupAllowed || runnerGroupID != req.ExpectedRunnerGroupID) {
+		return GitHubRunnerProviderPreflight{}, errors.New("strict pilot group authorization refused")
+	}
 	endpoint := fmt.Sprintf("%s/orgs/%s/actions/runners?per_page=100", c.baseURL, url.PathEscape(req.Organization))
 	seen := map[string]string{}
 	conflictSet := map[string]string{}
@@ -945,6 +1001,7 @@ func (c *httpGitHubRunnerClient) nextPage(linkHeader string) (string, error) {
 }
 
 type githubRunnerProviderModule struct {
+	controlledDispatch          *controlledDispatchGate
 	name                        string
 	config                      githubRunnerProviderConfig
 	client                      GitHubRunnerClient
@@ -1182,6 +1239,13 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 	if err := m.authorizeProvider(args); err != nil {
 		return nil, err
 	}
+	if m.controlledDispatch != nil {
+		switch method {
+		case "org_jit_config", "ack_org_jit_config", "remove_org_runner", "org_runner", "preflight", "workflow_run", "workflow_run_jobs":
+		default:
+			return nil, errors.New("operation unavailable for controlled dispatch sidecar")
+		}
+	}
 	switch method {
 	case "registration_token":
 		owner, repo, repository, err := repositoryArg(args)
@@ -1247,14 +1311,22 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if err := validateJITRunnerIdentity(workflow, ref, runnerName, runnerGroup, labels); err != nil {
 			return nil, err
 		}
+		if m.controlledDispatch != nil {
+			if err := m.controlledDispatch.authorize(ctx, m, args); err != nil {
+				return nil, err
+			}
+		}
 		preflight, err := m.client.PreflightOrg(ctx, GitHubRunnerProviderPreflightRequest{
-			Organization: organization,
-			Repository:   repository,
-			Workflow:     workflow,
-			Ref:          ref,
-			RunnerName:   runnerName,
-			RunnerGroup:  runnerGroup,
-			Labels:       labels,
+			Organization:          organization,
+			Repository:            repository,
+			Workflow:              workflow,
+			ExpectedHeadSHA:       stringArg(args, "expected_head_sha"),
+			ExpectedRunnerGroupID: strictIDArg(args, "expected_runner_group_id"),
+			ExpectedRepositoryID:  strictIDArg(args, "expected_repository_id"),
+			Ref:                   ref,
+			RunnerName:            runnerName,
+			RunnerGroup:           runnerGroup,
+			Labels:                labels,
 		}, m.config.Token)
 		if err != nil {
 			return nil, err
@@ -1387,13 +1459,16 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 			return nil, fmt.Errorf("labels: %w", err)
 		}
 		preflight, err := m.client.PreflightOrg(ctx, GitHubRunnerProviderPreflightRequest{
-			Organization: organization,
-			Repository:   repository,
-			Workflow:     stringArg(args, "workflow"),
-			Ref:          stringArg(args, "ref"),
-			RunnerName:   stringArg(args, "runner_name"),
-			RunnerGroup:  runnerGroup,
-			Labels:       labels,
+			Organization:          organization,
+			Repository:            repository,
+			Workflow:              stringArg(args, "workflow"),
+			ExpectedHeadSHA:       stringArg(args, "expected_head_sha"),
+			ExpectedRunnerGroupID: strictIDArg(args, "expected_runner_group_id"),
+			ExpectedRepositoryID:  strictIDArg(args, "expected_repository_id"),
+			Ref:                   stringArg(args, "ref"),
+			RunnerName:            stringArg(args, "runner_name"),
+			RunnerGroup:           runnerGroup,
+			Labels:                labels,
 		}, m.config.Token)
 		if err != nil {
 			return nil, err
@@ -1447,6 +1522,15 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if err != nil {
 			return nil, err
 		}
+		for i := range runs {
+			runs[i].RunAttempt = 0
+			runs[i].Repository = GitHubRunIdentity{}
+			runs[i].HeadRepository = GitHubRunIdentity{}
+			runs[i].Actor = GitHubRunIdentity{}
+			runs[i].TriggeringActor = GitHubRunIdentity{}
+			runs[i].WorkflowID = 0
+			runs[i].Event = ""
+		} // Preserve legacy response shape.
 		return map[string]any{"workflow_runs": runs}, nil
 	case "workflow_run":
 		owner, repo, repository, err := repositoryArg(args)
@@ -1464,7 +1548,7 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		out := map[string]any{
 			"id":          run.ID,
 			"status":      run.Status,
 			"conclusion":  run.Conclusion,
@@ -1474,7 +1558,17 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 			"html_url":    run.HTMLURL,
 			"created_at":  run.CreatedAt,
 			"updated_at":  run.UpdatedAt,
-		}, nil
+		}
+		if args["include_attempt"] == true {
+			out["run_attempt"] = run.RunAttempt
+			out["repository"] = run.Repository
+			out["head_repository"] = run.HeadRepository
+			out["workflow_id"] = run.WorkflowID
+			out["event"] = run.Event
+			out["actor"] = run.Actor
+			out["triggering_actor"] = run.TriggeringActor
+		}
+		return out, nil
 	case "workflow_run_jobs":
 		owner, repo, repository, err := repositoryArg(args)
 		if err != nil {
@@ -1490,9 +1584,33 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if runID <= 0 {
 			return nil, errors.New("run_id must be positive")
 		}
-		jobs, err := m.client.ListWorkflowRunJobs(ctx, owner, repo, runID, m.config.Token)
+		var jobs []GitHubWorkflowJob
+		attempt := strictIDArg(args, "expected_run_attempt")
+		if attempt != 0 {
+			client, ok := m.client.(interface {
+				ListWorkflowRunAttemptJobs(context.Context, string, string, int64, int64, string) ([]GitHubWorkflowJob, error)
+			})
+			if !ok || attempt < 1 {
+				return nil, errors.New("attempt-scoped readback unavailable")
+			}
+			jobs, err = client.ListWorkflowRunAttemptJobs(ctx, owner, repo, runID, attempt, m.config.Token)
+		} else {
+			jobs, err = m.client.ListWorkflowRunJobs(ctx, owner, repo, runID, m.config.Token)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if attempt == 0 {
+			// Preserve the legacy wire projection without mutating client-owned data.
+			if jobs != nil {
+				projection := make([]GitHubWorkflowJob, len(jobs))
+				copy(projection, jobs)
+				jobs = projection
+			}
+			for i := range jobs {
+				jobs[i].HeadSHA = ""
+				jobs[i].HeadBranch = ""
+			}
 		}
 		return map[string]any{"jobs": jobs}, nil
 	case "ephemeral_runner_job":
@@ -1624,26 +1742,32 @@ func (m *githubRunnerProviderModule) handleOrgRegistrationToken(w http.ResponseW
 
 func (m *githubRunnerProviderModule) handleOrgJITConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Repository  string   `json:"repository"`
-		Workflow    string   `json:"workflow"`
-		Ref         string   `json:"ref"`
-		RunnerName  string   `json:"runner_name"`
-		RunnerGroup string   `json:"runner_group"`
-		Labels      []string `json:"labels"`
+		Repository            string   `json:"repository"`
+		Workflow              string   `json:"workflow"`
+		ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
+		ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
+		ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
+		Ref                   string   `json:"ref"`
+		RunnerName            string   `json:"runner_name"`
+		RunnerGroup           string   `json:"runner_group"`
+		Labels                []string `json:"labels"`
 	}
 	if err := decodeProviderRequest(w, r, &req); err != nil {
 		writeProviderError(w, http.StatusBadRequest, fmt.Errorf("decode request: %w", err))
 		return
 	}
 	out, err := m.invokeMethod(r.Context(), "org_jit_config", map[string]any{
-		"organization":   r.PathValue("organization"),
-		"repository":     req.Repository,
-		"workflow":       req.Workflow,
-		"ref":            req.Ref,
-		"runner_name":    req.RunnerName,
-		"runner_group":   req.RunnerGroup,
-		"labels":         req.Labels,
-		"provider_token": bearerToken(r),
+		"organization":             r.PathValue("organization"),
+		"repository":               req.Repository,
+		"workflow":                 req.Workflow,
+		"expected_head_sha":        req.ExpectedHeadSHA,
+		"expected_runner_group_id": req.ExpectedRunnerGroupID,
+		"expected_repository_id":   req.ExpectedRepositoryID,
+		"ref":                      req.Ref,
+		"runner_name":              req.RunnerName,
+		"runner_group":             req.RunnerGroup,
+		"labels":                   req.Labels,
+		"provider_token":           bearerToken(r),
 	})
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
@@ -1716,26 +1840,32 @@ func (m *githubRunnerProviderModule) handleOrgRunner(w http.ResponseWriter, r *h
 
 func (m *githubRunnerProviderModule) handleOrgPreflight(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Repository  string   `json:"repository"`
-		Workflow    string   `json:"workflow"`
-		Ref         string   `json:"ref"`
-		RunnerName  string   `json:"runner_name"`
-		RunnerGroup string   `json:"runner_group"`
-		Labels      []string `json:"labels"`
+		Repository            string   `json:"repository"`
+		Workflow              string   `json:"workflow"`
+		ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
+		ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
+		ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
+		Ref                   string   `json:"ref"`
+		RunnerName            string   `json:"runner_name"`
+		RunnerGroup           string   `json:"runner_group"`
+		Labels                []string `json:"labels"`
 	}
 	if err := decodeProviderRequest(w, r, &req); err != nil {
 		writeProviderError(w, http.StatusBadRequest, fmt.Errorf("decode request: %w", err))
 		return
 	}
 	out, err := m.invokeMethod(r.Context(), "preflight", map[string]any{
-		"organization":   r.PathValue("organization"),
-		"repository":     req.Repository,
-		"workflow":       req.Workflow,
-		"ref":            req.Ref,
-		"runner_name":    req.RunnerName,
-		"runner_group":   req.RunnerGroup,
-		"labels":         req.Labels,
-		"provider_token": bearerToken(r),
+		"organization":             r.PathValue("organization"),
+		"repository":               req.Repository,
+		"workflow":                 req.Workflow,
+		"expected_head_sha":        req.ExpectedHeadSHA,
+		"expected_runner_group_id": req.ExpectedRunnerGroupID,
+		"expected_repository_id":   req.ExpectedRepositoryID,
+		"ref":                      req.Ref,
+		"runner_name":              req.RunnerName,
+		"runner_group":             req.RunnerGroup,
+		"labels":                   req.Labels,
+		"provider_token":           bearerToken(r),
 	})
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
@@ -1793,6 +1923,13 @@ func (m *githubRunnerProviderModule) handleWorkflowRuns(w http.ResponseWriter, r
 }
 
 func (m *githubRunnerProviderModule) handleWorkflowRunJobs(w http.ResponseWriter, r *http.Request) {
+	if values, supplied := r.URL.Query()["expected_run_attempt"]; supplied {
+		if len(values) != 1 || strictIDArg(map[string]any{"attempt": values[0]}, "attempt") <= 0 {
+			writeProviderError(w, http.StatusBadRequest, errors.New("exact attempt query is required"))
+			return
+		}
+	}
+
 	runID, err := strconv.ParseInt(r.PathValue("run_id"), 10, 64)
 	if err != nil || runID <= 0 {
 		writeProviderError(w, http.StatusBadRequest, errors.New("run_id must be positive"))
@@ -1801,9 +1938,10 @@ func (m *githubRunnerProviderModule) handleWorkflowRunJobs(w http.ResponseWriter
 	owner := r.PathValue("owner")
 	repo := r.PathValue("repo")
 	out, err := m.invokeMethod(r.Context(), "workflow_run_jobs", map[string]any{
-		"repository":     owner + "/" + repo,
-		"run_id":         runID,
-		"provider_token": bearerToken(r),
+		"repository":           owner + "/" + repo,
+		"run_id":               runID,
+		"expected_run_attempt": r.URL.Query().Get("expected_run_attempt"),
+		"provider_token":       bearerToken(r),
 	})
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
@@ -1819,9 +1957,10 @@ func (m *githubRunnerProviderModule) handleWorkflowRun(w http.ResponseWriter, r 
 		return
 	}
 	out, err := m.invokeMethod(r.Context(), "workflow_run", map[string]any{
-		"repository":     r.PathValue("owner") + "/" + r.PathValue("repo"),
-		"run_id":         runID,
-		"provider_token": bearerToken(r),
+		"repository":      r.PathValue("owner") + "/" + r.PathValue("repo"),
+		"run_id":          runID,
+		"include_attempt": r.URL.Query().Get("include_attempt") == "true",
+		"provider_token":  bearerToken(r),
 	})
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
@@ -2486,18 +2625,24 @@ func ephemeralRunnerJobRequestFromArgs(args map[string]any) (EphemeralRunnerJobR
 		return EphemeralRunnerJobRequest{}, fmt.Errorf("workflow_inputs: %w", err)
 	}
 	return EphemeralRunnerJobRequest{
-		Mode:                EphemeralRunnerJobMode(stringArg(args, "mode")),
-		Environment:         stringArg(args, "environment"),
-		OS:                  stringArg(args, "os"),
-		WorkerID:            stringArg(args, "worker_id"),
-		TaskID:              stringArg(args, "task_id"),
-		Organization:        organization,
-		Repository:          stringArg(args, "repository"),
-		Workflow:            stringArg(args, "workflow"),
-		Ref:                 stringArg(args, "ref"),
-		WorkflowInputs:      workflowInputs,
-		RunnerGroup:         stringArg(args, "runner_group"),
-		RequiredRuntimeCaps: requiredRuntimeCaps,
+		ExpectedHeadSHA:       stringArg(args, "expected_head_sha"),
+		ExpectedRunnerGroupID: strictIDArg(args, "expected_runner_group_id"),
+		ExpectedRepositoryID:  strictIDArg(args, "expected_repository_id"),
+		ExpectedRunAttempt:    strictIDArg(args, "expected_run_attempt"),
+		WorkflowRunID:         strictIDArg(args, "workflow_run_id"),
+		WorkflowJobID:         strictIDArg(args, "workflow_job_id"),
+		Mode:                  EphemeralRunnerJobMode(stringArg(args, "mode")),
+		Environment:           stringArg(args, "environment"),
+		OS:                    stringArg(args, "os"),
+		WorkerID:              stringArg(args, "worker_id"),
+		TaskID:                stringArg(args, "task_id"),
+		Organization:          organization,
+		Repository:            stringArg(args, "repository"),
+		Workflow:              stringArg(args, "workflow"),
+		Ref:                   stringArg(args, "ref"),
+		WorkflowInputs:        workflowInputs,
+		RunnerGroup:           stringArg(args, "runner_group"),
+		RequiredRuntimeCaps:   requiredRuntimeCaps,
 	}, nil
 }
 

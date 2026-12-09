@@ -28,12 +28,15 @@ const (
 )
 
 type providerProbePreflightRequest struct {
-	Repository  string   `json:"repository"`
-	Workflow    string   `json:"workflow"`
-	Ref         string   `json:"ref"`
-	RunnerName  string   `json:"runner_name"`
-	RunnerGroup string   `json:"runner_group"`
-	Labels      []string `json:"labels"`
+	ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
+	ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
+	ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
+	Repository            string   `json:"repository"`
+	Workflow              string   `json:"workflow"`
+	Ref                   string   `json:"ref"`
+	RunnerName            string   `json:"runner_name"`
+	RunnerGroup           string   `json:"runner_group"`
+	Labels                []string `json:"labels"`
 }
 
 type providerProbeReadyResponse struct {
@@ -83,6 +86,9 @@ func runProviderProbe(ctx context.Context, args []string, stdout io.Writer) erro
 	repository := fs.String("repository", "", "target owner/repository")
 	workflow := fs.String("workflow", "", "target workflow file")
 	ref := fs.String("ref", "", "full target commit SHA")
+	expectedGroupID := fs.Int64("expected-runner-group-id", 0, "strict approved runner group ID")
+	expectedRepositoryID := fs.Int64("expected-repository-id", 0, "strict approved private repository ID")
+	authorizationRef := fs.String("authorization-ref", "", "strict pilot authorization ref (refs/heads/main)")
 	runnerName := fs.String("runner-name", "", "unique preflight runner name")
 	runnerGroup := fs.String("runner-group", "", "allowed runner group")
 	var labels providerProbeFlags
@@ -104,6 +110,17 @@ func runProviderProbe(ctx context.Context, args []string, stdout io.Writer) erro
 	if err != nil {
 		return err
 	}
+	if *authorizationRef == "" && (*expectedGroupID != 0 || *expectedRepositoryID != 0) {
+		return errors.New("incomplete strict identity")
+	}
+	if *authorizationRef != "" {
+		if *expectedGroupID <= 0 || *expectedRepositoryID <= 0 {
+			return errors.New("strict immutable identities missing")
+		}
+		if err := internal.ValidateStrictPilotRevision(*authorizationRef, *ref); err != nil {
+			return err
+		}
+	}
 	client, err := newProviderProbeHTTPClient(*caFile)
 	if err != nil {
 		return err
@@ -123,6 +140,12 @@ func runProviderProbe(ctx context.Context, args []string, stdout io.Writer) erro
 		RunnerName:  strings.TrimSpace(*runnerName),
 		RunnerGroup: strings.TrimSpace(*runnerGroup),
 		Labels:      append([]string(nil), labels...),
+	}
+	if *authorizationRef != "" {
+		request.Ref = *authorizationRef
+		request.ExpectedHeadSHA = *ref
+		request.ExpectedRunnerGroupID = *expectedGroupID
+		request.ExpectedRepositoryID = *expectedRepositoryID
 	}
 	preflightURL := baseURL.ResolveReference(&url.URL{Path: "/v1/actions/orgs/" + url.PathEscape(strings.TrimSpace(*organization)) + "/runners/preflight"})
 	var preflight internal.GitHubRunnerProviderPreflight
@@ -292,7 +315,14 @@ func validateProviderProbePreflight(preflight internal.GitHubRunnerProviderPrefl
 	if preflight.Organization != organization || preflight.RunnerGroup != request.RunnerGroup || preflight.RunnerGroupID <= 0 {
 		return errors.New("provider preflight identity or runner group mismatch")
 	}
-	if preflight.Ref != request.Ref || preflight.ResolvedRefSHA != request.Ref || preflight.ResolvedWorkflowPath != expectedWorkflowPath {
+	expectedSHA := request.Ref
+	if request.ExpectedHeadSHA != "" {
+		expectedSHA = request.ExpectedHeadSHA
+		if preflight.RunnerGroupID != request.ExpectedRunnerGroupID {
+			return errors.New("strict group identity mismatch")
+		}
+	}
+	if preflight.Ref != request.Ref || preflight.ResolvedRefSHA != expectedSHA || preflight.ResolvedWorkflowPath != expectedWorkflowPath {
 		return errors.New("provider preflight workflow or ref mismatch")
 	}
 	if !isProviderProbeFullSHA(preflight.ResolvedRefSHA) || !preflight.ActionsEnabled || !preflight.SelfHostedAllowed {

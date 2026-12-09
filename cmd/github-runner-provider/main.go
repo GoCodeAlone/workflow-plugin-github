@@ -95,7 +95,19 @@ func runProviderService(ctx context.Context, logger *slog.Logger, args []string)
 	if err := validateProviderTransport(addr, tlsCertFile, tlsKeyFile); err != nil {
 		return err
 	}
-	service, err := internal.NewGitHubRunnerProviderHTTPService("github-runner-provider", config)
+	mode, digest, err := pilotOIDCModeFromEnvironment()
+	if err != nil {
+		return err
+	}
+	var service *internal.GitHubRunnerProviderHTTPService
+	if mode {
+		if tlsCertFile == "" || tlsKeyFile == "" {
+			return errors.New("pilot requires TLS")
+		}
+		service, err = internal.NewPilotOIDCProviderHTTPService("github-runner-provider", config, digest)
+	} else {
+		service, err = internal.NewGitHubRunnerProviderHTTPService("github-runner-provider", config)
+	}
 	if err != nil {
 		return err
 	}
