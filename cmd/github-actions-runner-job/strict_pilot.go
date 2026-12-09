@@ -11,6 +11,9 @@ import (
 func (d *runnerDriver) strictPilotBeforeJIT(ctx context.Context, mode internal.EphemeralRunnerJobMode, spec internal.EphemeralRunnerJobSpec) error {
 	req := d.req
 	if req.ExpectedHeadSHA == "" && req.ExpectedRunAttempt == 0 && req.ExpectedRunnerGroupID == 0 && req.ExpectedRepositoryID == 0 {
+		if capturedAuthorityConfigured() {
+			return errors.New("captured pilot requires strict tuple")
+		}
 		return nil
 	}
 	if err := internal.ValidateStrictPilotRevision(req.Ref, req.ExpectedHeadSHA); err != nil {

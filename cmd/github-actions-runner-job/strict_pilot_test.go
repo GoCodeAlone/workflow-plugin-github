@@ -15,7 +15,7 @@ type strictPilotTransport func(*http.Request) (*http.Response, error)
 func (f strictPilotTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestStrictPilotAttachBeforeRegistration(t *testing.T) {
 	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	for _, name := range []string{"allowed", "attempt", "head", "branch", "run_id", "workflow", "job_run", "assigned", "labels", "missing_sha", "missing_ref", "group", "drift", "bare_path", "short_ref", "tag_ref"} {
+	for _, name := range []string{"captured_bare", "captured_refused", "captured_assigned", "allowed", "attempt", "head", "branch", "run_id", "workflow", "job_run", "assigned", "labels", "missing_sha", "missing_ref", "group", "drift", "bare_path", "short_ref", "tag_ref"} {
 		t.Run(name, func(t *testing.T) {
 			req := internal.EphemeralRunnerJobRequest{Organization: "Owner", Repository: "Owner/repo", Workflow: "pilot.yml", Ref: "refs/heads/main", ExpectedHeadSHA: sha, ExpectedRunnerGroupID: 12, ExpectedRepositoryID: 99, ExpectedRunAttempt: 1, WorkflowRunID: 11, WorkflowJobID: 22}
 			spec := internal.EphemeralRunnerJobSpec{RunnerName: "pilot-runner", RunnerGroup: "pilot", Labels: []string{"task-only"}}
@@ -25,10 +25,25 @@ func TestStrictPilotAttachBeforeRegistration(t *testing.T) {
 			if name == "missing_ref" {
 				req.Ref = ""
 			}
+			captured := strings.HasPrefix(name, "captured_")
+			if captured {
+				t.Setenv("GITHUB_RUNNER_PROVIDER_PILOT_INTENT_SHA256", "sha256:"+strings.Repeat("a", 64))
+				t.Setenv("GITHUB_RUNNER_PROVIDER_PILOT_DOWNSTREAM_NAME", "approved-job")
+			}
 			mutations := 0
-			c := &providerSidecarClient{http: &http.Client{Transport: strictPilotTransport(func(r *http.Request) (*http.Response, error) {
+			c := &providerSidecarClient{baseURL: "https://fixture.invalid", token: "synthetic-provider", http: &http.Client{Transport: strictPilotTransport(func(r *http.Request) (*http.Response, error) {
 				var out any
 				switch {
+				case r.URL.Path == internal.CapturedAuthorityPath:
+					var q internal.CapturedAuthorityRequest
+					if json.NewDecoder(r.Body).Decode(&q) != nil {
+						t.Fatal("request")
+					}
+					hash := internal.CapturedAuthorityRequestHash(q)
+					if name == "captured_refused" {
+						hash = "wrong"
+					}
+					out = internal.CapturedAuthorityResponse{Status: "captured-authority-only-not-job-eligibility", RequestHash: hash}
 				case strings.HasSuffix(r.URL.Path, "/preflight"):
 					var in map[string]any
 					if json.NewDecoder(r.Body).Decode(&in) != nil || in["expected_head_sha"] != sha || in["ref"] != "refs/heads/main" {
@@ -59,7 +74,7 @@ func TestStrictPilotAttachBeforeRegistration(t *testing.T) {
 					if name == "workflow" {
 						run.Path = ".github/workflows/other.yml@refs/heads/main"
 					}
-					if name == "bare_path" {
+					if name == "bare_path" || captured {
 						run.Path = ".github/workflows/pilot.yml"
 					}
 					if name == "short_ref" {
@@ -77,7 +92,7 @@ func TestStrictPilotAttachBeforeRegistration(t *testing.T) {
 					if name == "job_run" {
 						j.RunID = 0
 					}
-					if name == "assigned" {
+					if name == "assigned" || name == "captured_assigned" {
 						j.RunnerID = 33
 					}
 					if name == "labels" {
@@ -94,12 +109,12 @@ func TestStrictPilotAttachBeforeRegistration(t *testing.T) {
 			// Use the real driver entry point for refusals; successful preflight deliberately stops before JIT.
 			d := &runnerDriver{req: req, sidecar: c, runnerDir: "/does-not-exist"}
 			var err error
-			if name == "allowed" {
+			if name == "allowed" || name == "captured_bare" {
 				err = d.strictPilotBeforeJIT(context.Background(), internal.EphemeralRunnerJobModeAttachToQueued, spec)
 			} else {
 				_, err = d.RunGitHubJob(context.Background(), internal.EphemeralRunnerJobModeAttachToQueued, spec)
 			}
-			if (err == nil) != (name == "allowed") || mutations != 0 {
+			if (err == nil) != (name == "allowed" || name == "captured_bare") || mutations != 0 {
 				t.Fatalf("err=%v mutations=%d", err, mutations)
 			}
 		})

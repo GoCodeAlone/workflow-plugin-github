@@ -33,11 +33,11 @@ func TestPilotOIDCPreflight(t *testing.T) {
 	}
 	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]any{"kty": "RSA", "kid": "synthetic", "use": "sig", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
 	now := time.Unix(1800000000, 0)
-	for _, name := range []string{"selector-progress", "selector-terminal-run", "selector-terminal-job", "selector-waiting-job", "selector-later", "selector-duplicate", "selector-wrong-name", "selector-preflight", "selector-assigned", "selector-retry", "selector-unbound-run", "capture-downstream-later", "capture-expired", "capture-drift", "positive-replay-reopen", "signature", "issuer", "audience", "expired", "future", "missing-nbf", "repo", "public", "workflow", "sha", "tag", "attempt", "event", "actor", "check-run", "hosted", "intent", "preflight-id", "preflight-name", "preflight-runner", "preflight-membership", "compute-assigned", "compute-missing", "head-repo", "canceled"} {
+	for _, name := range []string{"runtime-capture", "selector-progress", "selector-terminal-run", "selector-terminal-job", "selector-waiting-job", "selector-later", "selector-duplicate", "selector-wrong-name", "selector-preflight", "selector-assigned", "selector-retry", "selector-unbound-run", "capture-downstream-later", "capture-expired", "capture-drift", "positive-replay-reopen", "signature", "issuer", "audience", "expired", "future", "missing-nbf", "repo", "public", "workflow", "sha", "tag", "attempt", "event", "actor", "check-run", "hosted", "intent", "preflight-id", "preflight-name", "preflight-runner", "preflight-membership", "compute-assigned", "compute-missing", "head-repo", "canceled"} {
 		t.Run(name, func(t *testing.T) {
 			m, b, d, cfg := storeFixture(t)
 			_ = cfg
-			if strings.HasPrefix(name, "selector-") {
+			if strings.HasPrefix(name, "selector-") || name == "runtime-capture" {
 				b.DownstreamName = "approved-compute-job"
 				b.Receipt.JobID = 0
 				if name == "selector-unbound-run" {
@@ -140,6 +140,86 @@ func TestPilotOIDCPreflight(t *testing.T) {
 				cancel()
 			}
 
+			if name == "runtime-capture" {
+				reader.evidence.Jobs = reader.evidence.Jobs[:1]
+				intentBytes, _ := json.Marshal(intent)
+				f, err := m.stateRoot.OpenFile(pilotIntentFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.Write(intentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				h := newPilotRuntimeHandler(m, receiptHash(intentBytes), func(context.Context) (*pilotOIDCVerifier, error) { calls++; return v, nil }, reader, func() time.Time { return now })
+				req := httptest.NewRequest("POST", "https://fixture.invalid/v1/actions/controlled-dispatch/oidc", nil)
+				req.Header.Set("Authorization", "Bearer "+raw)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != 200 || calls != 1 || strings.Contains(w.Body.String(), raw) {
+					t.Fatalf("runtime %d", w.Code)
+				}
+				// Actual dedicated handler, canonical driver request encoder,
+				// and signed capture. Readback must not bind/consume/register.
+				request := CapturedAuthorityForRequest(EphemeralRunnerJobRequest{Repository: b.Receipt.Repository, Workflow: b.Receipt.Workflow, Ref: b.Receipt.CanonicalRef, ExpectedHeadSHA: b.Receipt.HeadSHA, WorkflowRunID: b.Receipt.RunID, ExpectedRunAttempt: b.Receipt.Attempt, ExpectedRepositoryID: b.Receipt.RepositoryID, ExpectedRunnerGroupID: b.Receipt.GroupID, TaskID: b.Receipt.TaskID, WorkerID: b.Receipt.WorkerID}, receiptHash(intentBytes), b.DownstreamName)
+				for _, kind := range []string{"positive", "token", "intent", "selector", "task", "ref", "stale", "unknown"} {
+					q := request
+					token := "synthetic-provider"
+					path := CapturedAuthorityPath
+					switch kind {
+					case "token":
+						token = "wrong"
+					case "intent":
+						q.IntentDigest = "sha256:" + strings.Repeat("b", 64)
+					case "selector":
+						q.Selector = "other"
+					case "task":
+						q.TaskID = "other"
+					case "ref":
+						q.Ref = "refs/tags/main"
+					case "stale":
+						now = now.Add(time.Hour)
+					case "unknown":
+						path += "/unknown"
+					}
+					body, _ := json.Marshal(q)
+					rr := httptest.NewRequest("POST", "https://fixture.invalid"+path, strings.NewReader(string(body)))
+					rr.Header.Set("Authorization", "Bearer "+token)
+					ww := httptest.NewRecorder()
+					h.ServeHTTP(ww, rr)
+					if kind == "positive" {
+						var out CapturedAuthorityResponse
+						if ww.Code != 200 || json.Unmarshal(ww.Body.Bytes(), &out) != nil || out.RequestHash != CapturedAuthorityRequestHash(q) {
+							t.Fatal("readback positive", ww.Code)
+						}
+					} else if ww.Code == 200 {
+						t.Fatal("readback accepted", kind)
+					}
+					if kind == "stale" {
+						now = now.Add(-time.Hour)
+					}
+				}
+				if _, err := m.stateRoot.Stat("oidc-job-bound-" + b.Instance + "-" + b.Nonce); !os.IsNotExist(err) {
+					t.Fatal("readback bound a job")
+				}
+				if m.controlledDispatch.consumed {
+					t.Fatal("readback consumed")
+				}
+				stored, err := m.stateRoot.ReadFile(oidcCaptureName(b))
+				if err != nil || strings.Contains(string(stored), raw) {
+					t.Fatal("raw JWT persistence")
+				}
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != 409 || calls != 1 {
+					t.Fatal("runtime replay")
+				}
+				return
+			}
 			if strings.HasPrefix(name, "selector-") {
 				reader.evidence.Jobs = reader.evidence.Jobs[:1]
 				err := v.Capture(ctx, raw, intent, reader, m.stateRoot)
