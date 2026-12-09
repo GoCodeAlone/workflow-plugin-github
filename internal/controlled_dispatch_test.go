@@ -54,7 +54,7 @@ func receiptBytes(r ControlledDispatchReceipt) ([]byte, string) {
 	return b, "sha256:" + hex.EncodeToString(s[:])
 }
 func TestControlledDispatchRealHandler(t *testing.T) {
-	for _, name := range []string{"allow", "unproven", "replayed_authority", "repository", "head_repository", "workflow", "event", "actor", "triggering_actor", "head", "branch", "attempt", "run", "status", "tag_path", "missing_path", "job_run", "job_head", "assigned", "labels", "duplicate_job", "missing_strict"} {
+	for _, name := range []string{"allow", "unproven", "replayed_authority", "repository", "head_repository", "workflow", "event", "actor", "triggering_actor", "head", "branch", "attempt", "run", "status", "legacy_in_progress", "tag_path", "missing_path", "job_run", "job_head", "assigned", "labels", "duplicate_job", "missing_strict"} {
 		t.Run(name, func(t *testing.T) {
 			r, spec := receiptFixture()
 			authority := &receiptAuthority{proved: true}
@@ -90,6 +90,8 @@ func TestControlledDispatchRealHandler(t *testing.T) {
 				c.run.RunAttempt++
 			case "run":
 				c.run.ID++
+			case "legacy_in_progress":
+				c.run.Status = "in_progress"
 			case "status":
 				c.run.Status = "completed"
 			case "tag_path":

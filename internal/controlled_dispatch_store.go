@@ -22,9 +22,10 @@ var errOperatorReceipt = errors.New("operator receipt unavailable or refused")
 type CanonicalDispatchVerifier func(context.Context, ControlledDispatchReceipt) error
 
 type operatorReceiptBinding struct {
-	Instance string                    `json:"instance"`
-	Nonce    string                    `json:"nonce"`
-	Receipt  ControlledDispatchReceipt `json:"receipt"`
+	DownstreamName string                    `json:"downstream_name,omitempty"`
+	Instance       string                    `json:"instance"`
+	Nonce          string                    `json:"nonce"`
+	Receipt        ControlledDispatchReceipt `json:"receipt"`
 }
 
 type operatorReceiptStore struct {

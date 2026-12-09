@@ -44,14 +44,19 @@ type ControlledDispatchAuthority interface {
 }
 
 type controlledDispatchGate struct {
-	receipt   ControlledDispatchReceipt
-	digest    string
-	authority ControlledDispatchAuthority
-	mu        sync.Mutex
-	consumed  bool
+	receipt          ControlledDispatchReceipt
+	digest           string
+	authority        ControlledDispatchAuthority
+	mu               sync.Mutex
+	consumed         bool
+	prepare          func(context.Context) error
+	signedInProgress bool
 }
 
 func newControlledDispatchGate(raw []byte, expectedDigest string, authority ControlledDispatchAuthority) (*controlledDispatchGate, error) {
+	return newControlledDispatchShape(raw, expectedDigest, authority, false)
+}
+func newControlledDispatchShape(raw []byte, expectedDigest string, authority ControlledDispatchAuthority, allowMissingJob bool) (*controlledDispatchGate, error) {
 	bad := errors.New("controlled dispatch receipt unavailable or invalid")
 	if authority == nil || len(raw) == 0 || len(raw) > 8192 {
 		return nil, bad
@@ -69,7 +74,7 @@ func newControlledDispatchGate(raw []byte, expectedDigest string, authority Cont
 	if err != nil || string(canonical) != string(raw) {
 		return nil, bad
 	}
-	if r.Schema != 1 || r.Event != "workflow_dispatch" || r.CanonicalRef != "refs/heads/main" || !isFullGitSHA(r.HeadSHA) || r.HeadSHA != strings.ToLower(r.HeadSHA) || r.RepositoryID <= 0 || r.HeadRepositoryID != r.RepositoryID || r.WorkflowID <= 0 || r.ActorID <= 0 || r.RunID <= 0 || r.Attempt != 1 || r.JobID <= 0 || r.GroupID <= 0 {
+	if r.Schema != 1 || r.Event != "workflow_dispatch" || r.CanonicalRef != "refs/heads/main" || !isFullGitSHA(r.HeadSHA) || r.HeadSHA != strings.ToLower(r.HeadSHA) || r.RepositoryID <= 0 || r.HeadRepositoryID != r.RepositoryID || r.WorkflowID <= 0 || r.ActorID <= 0 || r.RunID <= 0 || r.Attempt != 1 || (r.JobID < 0 || (r.JobID == 0 && !allowMissingJob)) || r.GroupID <= 0 {
 		return nil, bad
 	}
 	for _, s := range []string{r.Organization, r.Repository, r.Workflow, r.RunnerGroup, r.TaskID, r.WorkerID} {
@@ -107,6 +112,12 @@ func (g *controlledDispatchGate) authorize(ctx context.Context, m *githubRunnerP
 	if g.consumed {
 		return bad
 	}
+	if g.prepare != nil {
+		if err := g.prepare(ctx); err != nil {
+			return bad
+		}
+		g.prepare = nil
+	}
 	r := g.receipt
 	spec, err := BuildEphemeralRunnerJobSpec(EphemeralRunnerJobRequest{Environment: "stg", OS: "linux", TaskID: r.TaskID, WorkerID: r.WorkerID, RunnerGroup: r.RunnerGroup})
 	if err != nil {
@@ -134,7 +145,7 @@ func (g *controlledDispatchGate) authorize(ctx context.Context, m *githubRunnerP
 	}
 	// Path is workflow identity only. Do not infer canonical branch from it.
 	path, suffix, _ := strings.Cut(run.Path, "@")
-	if path != r.Workflow || (suffix != "" && suffix != "main" && suffix != r.CanonicalRef) || (run.Status != "queued" && run.Status != "waiting") || run.ID != r.RunID || run.RunAttempt != r.Attempt || run.Repository.ID != r.RepositoryID || run.HeadRepository.ID != r.HeadRepositoryID || run.WorkflowID != r.WorkflowID || run.Event != r.Event || run.Actor.ID != r.ActorID || run.TriggeringActor.ID != r.ActorID || run.HeadSHA != r.HeadSHA || run.HeadBranch != "main" {
+	if path != r.Workflow || (suffix != "" && suffix != "main" && suffix != r.CanonicalRef) || (run.Status != "queued" && run.Status != "waiting" && !(g.signedInProgress && run.Status == "in_progress")) || run.ID != r.RunID || run.RunAttempt != r.Attempt || run.Repository.ID != r.RepositoryID || run.HeadRepository.ID != r.HeadRepositoryID || run.WorkflowID != r.WorkflowID || run.Event != r.Event || run.Actor.ID != r.ActorID || run.TriggeringActor.ID != r.ActorID || run.HeadSHA != r.HeadSHA || run.HeadBranch != "main" {
 		return bad
 	}
 	client, ok := m.client.(interface {

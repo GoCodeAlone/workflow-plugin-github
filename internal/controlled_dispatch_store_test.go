@@ -16,7 +16,7 @@ import (
 func storeFixture(t *testing.T) (*githubRunnerProviderModule, operatorReceiptBinding, string, map[string]any) {
 	t.Helper()
 	r, spec := receiptFixture()
-	b := operatorReceiptBinding{strings.Repeat("b", 64), strings.Repeat("c", 64), r}
+	b := operatorReceiptBinding{Instance: strings.Repeat("b", 64), Nonce: strings.Repeat("c", 64), Receipt: r}
 	dir := t.TempDir()
 	raw, _ := json.Marshal(b)
 	if err := os.WriteFile(filepath.Join(dir, operatorReceiptFile), raw, 0400); err != nil {
