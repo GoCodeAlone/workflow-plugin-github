@@ -1,0 +1,255 @@
+name: Canonical main Linux amd64 archive proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_source_sha:
+        description: Exact reviewed main commit to qualify (40 lowercase hex)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release-archive-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+      WORKFLOW_SOURCE_SHA: ${{ github.workflow_sha }}
+      WORKFLOW_SOURCE_REF: ${{ github.workflow_ref }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+      REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+      GOWORK: "off"
+      GOENV: "off"
+      GOTOOLCHAIN: local
+      GOFLAGS: ""
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: 1536MiB
+      GOPRIVATE: github.com/GoCodeAlone/*
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: "1"
+      GIT_CONFIG_COUNT: "0"
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_ASKPASS: /bin/false
+    steps:
+      - name: Admit canonical manual request before setup
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "${GITHUB_REF_PROTECTED:-}" = "true"
+          test "$GITHUB_REPOSITORY" = "GoCodeAlone/workflow-plugin-github"
+          test "$REPOSITORY_ID" = "1166334892"
+          test "$REPOSITORY_PRIVATE" = "false"
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_REF" = "GoCodeAlone/workflow-plugin-github/.github/workflows/archive-proof.yml@refs/heads/main"
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 8 * 1024 * 1024 ))
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind checkout before tool setup
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Check manual admission refusal controls
+        run: python3 .github/scripts/test-manual-archive-proof.py
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install checksum-pinned GoReleaser for offline snapshot proof
+        timeout-minutes: 3
+        env:
+          GORELEASER_VERSION: 2.20.5
+          GORELEASER_SHA256: ec0820f23721d75a7ab89286ef21d5bcc4693c499c8a4e2872de34bc7289fa7f
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(go version)" = "go version go1.27.4 linux/amd64"
+          tool_root=$(mktemp -d "$RUNNER_TEMP/archive-proof-tool.XXXXXXXX")
+          archive="$tool_root/goreleaser.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 120 \
+            "https://github.com/goreleaser/goreleaser/releases/download/v$GORELEASER_VERSION/goreleaser_Linux_x86_64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$GORELEASER_SHA256" "$archive" | sha256sum -c -
+          python3 - "$archive" "$tool_root/goreleaser" <<'PY'
+          import os, shutil, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              entries = archive.getmembers()
+              selected = [entry for entry in entries if entry.name == "goreleaser"]
+              if len(entries) > 4096 or len(selected) != 1:
+                  raise SystemExit("missing or duplicate GoReleaser executable")
+              member = selected[0]
+              if not member.isfile() or not 0 < member.size <= 256 << 20:
+                  raise SystemExit("invalid GoReleaser executable")
+              with archive.extractfile(member) as source, open(sys.argv[2], "xb") as output:
+                  shutil.copyfileobj(source, output)
+                  if output.tell() != member.size:
+                      raise SystemExit("incomplete GoReleaser executable")
+          os.chmod(sys.argv[2], 0o700)
+          PY
+          printf '%s\n' "$tool_root" >> "$GITHUB_PATH"
+          NO_COLOR=1 "$tool_root/goreleaser" --version > "$tool_root/version.txt"
+          cat "$tool_root/version.txt"
+          python3 - "$tool_root/version.txt" <<'PY'
+          import pathlib, sys
+          versions = [line.split(":", 1)[1].strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.startswith("GitVersion:")]
+          if versions != ["2.20.5"]:
+              raise SystemExit("installed GoReleaser version differs")
+          PY
+      - name: Prepare the unchanged release module closure
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Require snapshot disk headroom
+        run: |
+          set -euo pipefail
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 4 * 1024 * 1024 ))
+          printf 'ARCHIVE_PROOF_FREE_KIB_BEFORE=%s\n' "$free_kib" >> "$GITHUB_ENV"
+      - name: Prove archives with the unchanged maintained entrypoint
+        timeout-minutes: 28
+        env:
+          GOPROXY: "off"
+          GONOPROXY: none
+          GOVCS: "*:off"
+          # Tidy/verify above authenticates the closure; go.sum checks remain active.
+          GOSUMDB: "off"
+          NO_COLOR: "1"
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          proof_root=$(mktemp -d "$RUNNER_TEMP/archive-proof.XXXXXXXX")
+          export GITHUB_PACKAGING_PROOF_DIR="$proof_root"
+          go version > "$proof_root/go-version.txt"
+          test "$(cat "$proof_root/go-version.txt")" = "go version go1.27.4 linux/amd64"
+          goreleaser --version > "$proof_root/goreleaser-version.txt"
+          status=0
+          go test -json -p=2 -count=1 -timeout=25m \
+            -run '^TestGitHubCLIReleaseArchiveLinuxAMD64$' . > "$proof_root/events.jsonl" || status=$?
+          cat "$proof_root/events.jsonl"
+          test "$status" = "0"
+          python3 - "$proof_root" <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          target = "TestGitHubCLIReleaseArchiveLinuxAMD64"
+          passed = package_passed = 0
+          with (root / "events.jsonl").open() as stream:
+              for line in stream:
+                  event = json.loads(line)
+                  if event.get("Action") in ("skip", "fail"):
+                      raise SystemExit("missing successful non-skipped archive proof")
+                  if event.get("Action") == "pass":
+                      if event.get("Test") == target:
+                          passed += 1
+                      elif "Test" not in event:
+                          package_passed += 1
+          if passed != 1 or package_passed != 1:
+              raise SystemExit("archive test did not complete exactly once")
+          runs = [path for path in root.glob("matrix-*") if path.is_dir()]
+          if len(runs) != 1:
+              raise SystemExit("missing or ambiguous fresh matrix output")
+          dist = runs[0] / "dist"
+          platforms = ("linux-amd64",)
+          expected = {family + "-" + platform + ".tar.gz" for family in ("github", "workflow-plugin-github") for platform in platforms}
+          actual = {path.name for path in dist.glob("*.tar.gz")}
+          if actual != expected:
+              raise SystemExit("archive matrix is incomplete or unexpected")
+          checksums = {}
+          for line in (dist / "checksums.txt").read_text().splitlines():
+              fields = line.split()
+              if len(fields) != 2 or len(fields[0]) != 64 or any(c not in "0123456789abcdef" for c in fields[0]) or fields[1] in checksums:
+                  raise SystemExit("malformed or duplicate archive checksum")
+              checksums[fields[1]] = fields[0]
+          verified = {}
+          for name in sorted(expected):
+              digest = hashlib.sha256()
+              with (dist / name).open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              value = digest.hexdigest()
+              if checksums.get(name) != value:
+                  raise SystemExit("archive checksum differs")
+              verified[name] = value
+          binaries = {}
+          required = {"github-runner-provider", "github-actions-runner-job"}
+          with tarfile.open(dist / "workflow-plugin-github-linux-amd64.tar.gz", "r:gz") as archive:
+              for member in archive:
+                  if member.name not in required:
+                      continue
+                  if member.name in binaries or not member.isfile() or not 0 < member.size <= 256 << 20:
+                      raise SystemExit("invalid or duplicate pilot payload")
+                  digest = hashlib.sha256()
+                  size = 0
+                  with archive.extractfile(member) as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                          size += len(chunk)
+                          digest.update(chunk)
+                  if size != member.size:
+                      raise SystemExit("incomplete pilot payload")
+                  binaries[member.name] = {"bytes": size, "sha256": digest.hexdigest()}
+          if set(binaries) != required:
+              raise SystemExit("missing pilot provider or runner")
+          compiler_before = (root / "go-version.txt").read_text().strip()
+          compiler_after = subprocess.check_output(["go", "version"], text=True).strip()
+          if compiler_before != "go version go1.27.4 linux/amd64" or compiler_after != compiler_before:
+              raise SystemExit("compiler identity differs across proof")
+          def tool_version(text):
+              versions = [line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("GitVersion:")]
+              if versions != ["2.20.5"]:
+                  raise SystemExit("GoReleaser identity differs across proof")
+              return versions[0]
+          observed_tool = tool_version((root / "goreleaser-version.txt").read_text())
+          if tool_version(subprocess.check_output(["goreleaser", "--version"], text=True)) != observed_tool:
+              raise SystemExit("GoReleaser changed during proof")
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          status = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=all"], text=True)
+          if (commit != os.environ["GITHUB_SHA"] or commit != os.environ["EXPECTED_SOURCE_SHA"]
+                  or commit != os.environ["WORKFLOW_SOURCE_SHA"] or status
+                  or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+                  or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+                  or os.environ["WORKFLOW_SOURCE_REF"] != "GoCodeAlone/workflow-plugin-github/.github/workflows/archive-proof.yml@refs/heads/main"):
+              raise SystemExit("source or attempt changed before receipt")
+          receipt = {
+              "scope": "go-module-offline-goreleaser-linux-amd64-archive-proof",
+              "source_commit": commit, "source_tree": tree,
+              "requested_source_sha": os.environ["EXPECTED_SOURCE_SHA"],
+              "workflow_ref": os.environ["WORKFLOW_SOURCE_REF"],
+              "workflow_sha": os.environ["WORKFLOW_SOURCE_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "go_version": compiler_after, "goreleaser": observed_tool,
+              "goreleaser_archive_sha256": "ec0820f23721d75a7ab89286ef21d5bcc4693c499c8a4e2872de34bc7289fa7f",
+              "disk_free_before_snapshot_bytes": int(os.environ["ARCHIVE_PROOF_FREE_KIB_BEFORE"]) * 1024,
+              "disk_free_after_snapshot_bytes": shutil.disk_usage(root).free,
+              "archives": verified, "pilot_binaries": binaries
+          }
+          text = json.dumps(receipt, sort_keys=True)
+          (root / "receipt.json").write_text(text + "\n")
+          print(text)
+          PY

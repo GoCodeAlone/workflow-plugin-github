@@ -25,6 +25,21 @@ import (
 )
 
 func TestGitHubCLIReleaseArchiveMatrix(t *testing.T) {
+	testGitHubCLIReleaseArchives(t, false)
+}
+
+// TestGitHubCLIReleaseArchiveLinuxAMD64 qualifies only the pilot archive pair.
+// It preserves the full matrix test and does not qualify fleet platforms.
+func TestGitHubCLIReleaseArchiveLinuxAMD64(t *testing.T) {
+	testGitHubCLIReleaseArchives(t, true)
+}
+
+func testGitHubCLIReleaseArchives(t *testing.T, linuxAMD64Only bool) {
+	t.Helper()
+	platforms := []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64"}
+	if linuxAMD64Only {
+		platforms = []string{"linux-amd64"}
+	}
 	base := os.Getenv("GITHUB_PACKAGING_PROOF_DIR")
 	if base == "" {
 		t.Skip("set GITHUB_PACKAGING_PROOF_DIR for the full GoReleaser archive proof")
@@ -44,6 +59,9 @@ func TestGitHubCLIReleaseArchiveMatrix(t *testing.T) {
 	var config yaml.Node
 	if err := yaml.Unmarshal(source, &config); err != nil {
 		t.Fatal(err)
+	}
+	if linuxAMD64Only {
+		limitReleaseProofToLinuxAMD64(t, &config)
 	}
 	config.Content[0].Content = append(config.Content[0].Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "dist"}, &yaml.Node{Kind: yaml.ScalarNode, Value: filepath.Join(dir, "dist")})
 	data, err := yaml.Marshal(&config)
@@ -72,7 +90,7 @@ func TestGitHubCLIReleaseArchiveMatrix(t *testing.T) {
 	if current := releaseProofGit(t, ".", "rev-parse", "--verify", "HEAD"); current != revision {
 		t.Fatalf("source HEAD changed during archive build: got %s, want %s", current, revision)
 	}
-	for _, platform := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64"} {
+	for _, platform := range platforms {
 		path := filepath.Join(dir, "dist", "github-"+platform+".tar.gz")
 		file, err := os.Open(path)
 		if err != nil {
@@ -145,6 +163,114 @@ func TestGitHubCLIReleaseArchiveMatrix(t *testing.T) {
 		t.Logf("archive=%s", path)
 	}
 	t.Logf("proof_dir=%s", dir)
+}
+
+func limitReleaseProofToLinuxAMD64(t *testing.T, config *yaml.Node) {
+	t.Helper()
+	if len(config.Content) != 1 || config.Content[0].Kind != yaml.MappingNode {
+		t.Fatal("unexpected release config root")
+	}
+	root := config.Content[0]
+	var builds *yaml.Node
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value == "builds" {
+			if builds != nil {
+				t.Fatal("duplicate release builds")
+			}
+			builds = root.Content[i+1]
+		}
+	}
+	if builds == nil || builds.Kind != yaml.SequenceNode {
+		t.Fatal("missing release builds")
+	}
+	want := map[string]bool{
+		"github-cli": true, "workflow-plugin-github": true,
+		"github-runner-provider": true, "github-actions-runner-job": true,
+	}
+	seen := make(map[string]bool)
+	for _, build := range builds.Content {
+		if build.Kind != yaml.MappingNode {
+			t.Fatal("unexpected release build")
+		}
+		fields := make(map[string]*yaml.Node)
+		for i := 0; i < len(build.Content); i += 2 {
+			key := build.Content[i].Value
+			if fields[key] != nil {
+				t.Fatal("duplicate release build field")
+			}
+			fields[key] = build.Content[i+1]
+		}
+		id := fields["id"]
+		if id == nil || !want[id.Value] || seen[id.Value] {
+			t.Fatal("unexpected or duplicate pilot build identity")
+		}
+		seen[id.Value] = true
+		for key, target := range map[string]string{"goos": "linux", "goarch": "amd64"} {
+			node := fields[key]
+			if node == nil || node.Kind != yaml.SequenceNode {
+				t.Fatal("missing pilot build target")
+			}
+			found := false
+			for _, value := range node.Content {
+				found = found || value.Kind == yaml.ScalarNode && value.Value == target
+			}
+			if !found {
+				t.Fatal("pilot target absent from canonical release build")
+			}
+			*node = yaml.Node{Kind: yaml.SequenceNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Value: target}}}
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatal("incomplete pilot build identities")
+	}
+}
+
+func TestReleaseProofLinuxAMD64Scope(t *testing.T) {
+	source, err := os.ReadFile(".goreleaser.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config yaml.Node
+	if err := yaml.Unmarshal(source, &config); err != nil {
+		t.Fatal(err)
+	}
+	before, err := yaml.Marshal(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := make(map[*yaml.Node]yaml.Node)
+	root := config.Content[0]
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value != "builds" {
+			continue
+		}
+		for _, build := range root.Content[i+1].Content {
+			for j := 0; j < len(build.Content); j += 2 {
+				if key := build.Content[j].Value; key == "goos" || key == "goarch" {
+					node := build.Content[j+1]
+					original[node] = *node
+				}
+			}
+		}
+	}
+	if len(original) != 8 {
+		t.Fatal("expected exactly two selectors for each of four builds")
+	}
+	limitReleaseProofToLinuxAMD64(t, &config)
+	for node, value := range original {
+		if node.Kind != yaml.SequenceNode || len(node.Content) != 1 ||
+			(node.Content[0].Value != "linux" && node.Content[0].Value != "amd64") {
+			t.Fatal("pilot build selector is not a single supported target")
+		}
+		*node = value
+	}
+	after, err := yaml.Marshal(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("pilot proof changed config beyond the eight target selectors")
+	}
 }
 
 func newReleaseProofRenderDir(t *testing.T, root string) string {
