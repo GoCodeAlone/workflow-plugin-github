@@ -1,0 +1,59 @@
+name: Pilot workflow lint
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/pilot-retained-build.yml
+      - .github/workflows/pilot-workflow-lint.yml
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Lint pilot workflow with pinned actionlint
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux x86_64"
+          lint_root=$(mktemp -d "$RUNNER_TEMP/pilot-actionlint.XXXXXXXX")
+          archive="$lint_root/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 90 --max-filesize 3000000 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$archive" | sha256sum -c -
+          python3 - "$archive" "$lint_root/actionlint" <<'PY'
+          import os, shutil, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              entries = archive.getmembers()
+              selected = [member for member in entries if member.name == "actionlint"]
+              if len(entries) > 4096 or len(selected) != 1:
+                  raise SystemExit("missing or duplicate actionlint executable")
+              member = selected[0]
+              if not member.isfile() or not 0 < member.size <= 16 << 20:
+                  raise SystemExit("invalid actionlint executable")
+              with archive.extractfile(member) as source, open(sys.argv[2], "xb") as output:
+                  shutil.copyfileobj(source, output)
+                  if output.tell() != member.size:
+                      raise SystemExit("incomplete actionlint executable")
+          os.chmod(sys.argv[2], 0o700)
+          PY
+          "$lint_root/actionlint" -version | tee "$lint_root/version.txt"
+          test "$(head -n 1 "$lint_root/version.txt")" = "1.7.12"
+          sha256sum "$lint_root/actionlint" .github/workflows/pilot-retained-build.yml .github/workflows/pilot-workflow-lint.yml
+          git rev-parse HEAD
+          # v1.7.12 predates this official hosted label; add only that literal.
+          # https://github.com/actions/runner-images#available-images
+          # This is a lint-table extension, not a self-hosted runner selection.
+          printf 'self-hosted-runner:\n  labels:\n    - ubuntu-26.04\n' > "$lint_root/actionlint.yaml"
+          "$lint_root/actionlint" -config-file "$lint_root/actionlint.yaml" \
+            .github/workflows/pilot-retained-build.yml .github/workflows/pilot-workflow-lint.yml
