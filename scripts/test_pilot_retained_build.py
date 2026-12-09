@@ -280,7 +280,7 @@ class WorkflowControls(unittest.TestCase):
                         env[key] = value
                 result = subprocess.run(["bash", "-c", guard], env=env, capture_output=True, timeout=3)
                 self.assertEqual(result.returncode == 0, change is None)
-        self.assertIn("if: $" + "{{ false }}", workflow)
+        self.assertNotIn("actions/upload-artifact@", workflow)
         self.assertNotIn("contents: write", workflow)
         self.assertNotIn("packages:", workflow)
         self.assertNotIn("secrets.", workflow)
@@ -289,7 +289,7 @@ class WorkflowControls(unittest.TestCase):
         self.assertNotIn("--load", workflow)
         self.assertIn("GONOPROXY: none", workflow)
         self.assertIn('GOVCS: "*:off"', workflow)
-        self.assertLess(workflow.index("Verify actual OCI bytes"), workflow.index("uses: actions/upload-artifact@"))
+        self.assertLess(workflow.index("Verify actual OCI bytes"), workflow.index("Verify admission and source after build"))
 
 if __name__ == "__main__":
     unittest.main()

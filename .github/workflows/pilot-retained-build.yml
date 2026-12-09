@@ -205,7 +205,7 @@ jobs:
           set -euo pipefail
           python3 controller/scripts/pilot_retained_build.py finish \
             "$GITHUB_WORKSPACE/source" "$PILOT_PROOF_ROOT" "$EXPECTED_PREPARED_SHA256"
-      - name: Recheck admission before any custody
+      - name: Verify admission and source after build
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
@@ -223,15 +223,3 @@ jobs:
           test "$(git -C source rev-parse HEAD)" = "$ARTIFACT_SOURCE"
           test "$(git -C source rev-parse 'HEAD^{tree}')" = "$ARTIFACT_TREE"
           test -z "$(git -C source status --porcelain=v1 --untracked-files=all)"
-      - name: Retain qualified public pilot payloads
-        # Deliberate public disclosure requires separate exact-source review.
-        if: ${{ false }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pilot-linux-amd64-40a11e72-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.bundle.outputs.custody_dir }}/*
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-          include-hidden-files: false
-          overwrite: false
