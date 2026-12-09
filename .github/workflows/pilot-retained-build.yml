@@ -254,6 +254,10 @@ jobs:
               receipt-mismatch run-binding archive-format module-not-approved module-replacement
               module-checksum build-setting oci-history oci-environment oci-config malformed-json
               missing-input-or-tool io-denied io-error malformed-input unexpected-error
+              main-package main-module-shape main-module-path main-module-version main-module-sum
+              main-module-replacement dependency-inventory dependency-shape settings-inventory
+              setting-shape setting-credential identity-os identity-arch identity-cgo identity-vcs
+              identity-revision identity-clean vcs-time-shape vcs-time-value
               """.split())
               def unique(pairs):
                   result = {}

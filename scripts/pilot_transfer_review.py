@@ -65,6 +65,10 @@ tool-timeout tool-output-limit tool-failed source-identity source-dirty
 receipt-mismatch run-binding archive-format module-not-approved module-replacement
 module-checksum build-setting oci-history oci-environment oci-config malformed-json
 missing-input-or-tool io-denied io-error malformed-input unexpected-error
+main-package main-module-shape main-module-path main-module-version main-module-sum
+main-module-replacement dependency-inventory dependency-shape settings-inventory
+setting-shape setting-credential identity-os identity-arch identity-cgo identity-vcs
+identity-revision identity-clean vcs-time-shape vcs-time-value
 """.split())
 CHECK_CODES = {
     "arguments": "invalid-arguments", "verifier identity": "verifier-identity",
@@ -85,6 +89,24 @@ CHECK_CODES = {
     "private or unknown OCI environment": "oci-environment", "OCI environment": "oci-environment",
     "unknown OCI runtime field": "oci-config", "unexpected OCI runtime configuration": "oci-config",
     "private OCI base label": "oci-config",
+    "main package": "main-package",
+    "main module shape": "main-module-shape",
+    "main module path": "main-module-path",
+    "main module version": "main-module-version",
+    "main module sum": "main-module-sum",
+    "main module replacement": "main-module-replacement",
+    "dependency inventory": "dependency-inventory",
+    "malformed module": "dependency-shape",
+    "build settings": "settings-inventory",
+    "malformed build setting": "setting-shape",
+    "credential marker in build setting": "setting-credential",
+    "embedded build OS": "identity-os",
+    "embedded build architecture": "identity-arch",
+    "embedded build CGO": "identity-cgo",
+    "embedded build VCS": "identity-vcs",
+    "embedded build revision": "identity-revision",
+    "embedded build cleanliness": "identity-clean",
+    "VCS timestamp": "vcs-time-shape",
 }
 _PHASE = "startup"
 
@@ -207,14 +229,20 @@ def approved_modules(source):
     return approved, sums
 
 def build_info(binary, path, approved, sums, m):
-    value = m.decode(quiet(["go", "version", "-m", "-json", str(path)]))
+    raw = quiet(["go", "version", "-m", "-json", str(path)])
+    try:
+        value = m.decode(raw)
+    except ValueError:
+        raise Refusal("malformed-json", "metadata JSON") from None
     need(isinstance(value, dict) and set(value) <= {"GoVersion", "Path", "Main", "Deps", "Settings"} and
          value.get("GoVersion") == "go1.27.4", "embedded compiler")
     need(value.get("Path") == BINARIES[binary], "main package")
     main = value.get("Main")
-    need(isinstance(main, dict) and set(main) <= {"Path", "Version", "Sum", "Replace"} and
-         main.get("Path") == ROOT and main.get("Version") == "(devel)" and
-         main.get("Sum", "") == "" and main.get("Replace") is None, "main module")
+    need(isinstance(main, dict) and set(main) <= {"Path", "Version", "Sum", "Replace"}, "main module shape")
+    need(main.get("Path") == ROOT, "main module path")
+    need(main.get("Version") == "(devel)", "main module version")
+    need(main.get("Sum", "") == "", "main module sum")
+    need(main.get("Replace") is None, "main module replacement")
     modules, seen = [], set()
     dependencies = value.get("Deps")
     need(isinstance(dependencies, list) and 0 < len(dependencies) <= 1024, "dependency inventory")
@@ -237,12 +265,20 @@ def build_info(binary, path, approved, sums, m):
              "unknown or duplicate build setting")
         need(not SECRET_MARKER.search(text), "credential marker in build setting")
         settings[key] = text
-    for key, expected in {"GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0",
-                          "vcs": "git", "vcs.revision": m.SOURCE, "vcs.modified": "false"}.items():
-        need(settings.get(key) == expected, "embedded build identity")
+    for key, expected, reason in (
+            ("GOOS", "linux", "embedded build OS"),
+            ("GOARCH", "amd64", "embedded build architecture"),
+            ("CGO_ENABLED", "0", "embedded build CGO"),
+            ("vcs", "git", "embedded build VCS"),
+            ("vcs.revision", m.SOURCE, "embedded build revision"),
+            ("vcs.modified", "false", "embedded build cleanliness")):
+        need(settings.get(key) == expected, reason)
     stamp = settings.get("vcs.time", "")
     need(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", stamp), "VCS timestamp")
-    datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    try:
+        datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        raise Refusal("vcs-time-value", "VCS timestamp value") from None
     return {
         "main_package": BINARIES[binary], "main_module": ROOT, "main_version": "(devel)",
         "go_version": value["GoVersion"], "dependencies": sorted(modules, key=lambda x: x["path"]),
