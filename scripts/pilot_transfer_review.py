@@ -22,6 +22,12 @@ IMPLEMENTATION_SHA256 = "f6ee897042708388bb8256ee1087bbc9dd33d76a013b5b89ca92193
 PRIMARY = "workflow-plugin-github-linux-amd64.tar.gz"
 IMAGE = "github-actions-runner-job-linux-amd64.oci.tar"
 ROOT = "github.com/GoCodeAlone/workflow-plugin-github"
+# Go 1.27.4 derives this one module version from the frozen commit's UTC
+# committer time and vetted ancestor v1.0.37 at 130c000f67a7a65e1f78ea0e55fbc41415c44989.
+# These are reviewed expectations, never values learned from a supplied binary.
+BUILD_REVISION = "40a11e72b290a71f3df6947314af117a4e723c97"
+BUILD_VCS_TIME = "2026-12-09T08:41:59Z"
+BUILD_MODULE_VERSION = "v1.0.38-0.20261209084159-40a11e72b290"
 BINARIES = {
     "workflow-plugin-github": ROOT + "/cmd/workflow-plugin-github",
     "github-runner-provider": ROOT + "/cmd/github-runner-provider",
@@ -107,6 +113,7 @@ CHECK_CODES = {
     "embedded build revision": "identity-revision",
     "embedded build cleanliness": "identity-clean",
     "VCS timestamp": "vcs-time-shape",
+    "VCS timestamp value": "vcs-time-value",
 }
 _PHASE = "startup"
 
@@ -229,6 +236,7 @@ def approved_modules(source):
     return approved, sums
 
 def build_info(binary, path, approved, sums, m):
+    need(m.SOURCE == BUILD_REVISION, "source identity")
     raw = quiet(["go", "version", "-m", "-json", str(path)])
     try:
         value = m.decode(raw)
@@ -240,7 +248,7 @@ def build_info(binary, path, approved, sums, m):
     main = value.get("Main")
     need(isinstance(main, dict) and set(main) <= {"Path", "Version", "Sum", "Replace"}, "main module shape")
     need(main.get("Path") == ROOT, "main module path")
-    need(main.get("Version") == "(devel)", "main module version")
+    need(main.get("Version") == BUILD_MODULE_VERSION, "main module version")
     need(main.get("Sum", "") == "", "main module sum")
     need(main.get("Replace") is None, "main module replacement")
     modules, seen = [], set()
@@ -279,8 +287,9 @@ def build_info(binary, path, approved, sums, m):
         datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     except ValueError:
         raise Refusal("vcs-time-value", "VCS timestamp value") from None
+    need(stamp == BUILD_VCS_TIME, "VCS timestamp value")
     return {
-        "main_package": BINARIES[binary], "main_module": ROOT, "main_version": "(devel)",
+        "main_package": BINARIES[binary], "main_module": ROOT, "main_version": BUILD_MODULE_VERSION,
         "go_version": value["GoVersion"], "dependencies": sorted(modules, key=lambda x: x["path"]),
         "vcs": {"kind": "git", "revision": m.SOURCE, "modified": False, "time": stamp},
         "build_setting_keys": sorted(settings), "other_setting_values": "withheld",

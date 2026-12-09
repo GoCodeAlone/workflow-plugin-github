@@ -31,12 +31,12 @@ def encoded(value):
 def build_metadata(name):
     return {
         "GoVersion": "go1.27.4", "Path": T.BINARIES[name],
-        "Main": {"Path": T.ROOT, "Version": "(devel)", "Sum": "", "Replace": None},
+        "Main": {"Path": T.ROOT, "Version": "v1.0.38-0.20261209084159-40a11e72b290", "Sum": "", "Replace": None},
         "Deps": [{"Path": MOD, "Version": VER, "Sum": SUM, "Replace": None}],
         "Settings": [{"Key": key, "Value": value} for key, value in {
             "GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0", "vcs": "git",
             "vcs.revision": M.SOURCE, "vcs.modified": "false",
-            "vcs.time": "2026-12-09T00:00:00Z", "-ldflags": "public fixture flags"}.items()],
+            "vcs.time": "2026-12-09T08:41:59Z", "-ldflags": "public fixture flags"}.items()],
     }
 
 def fake_quiet(args, cwd=None):
@@ -184,9 +184,54 @@ class MetadataTests(unittest.TestCase):
         for binary in T.BINARIES:
             with self.subTest(binary=binary), patch.object(T, "quiet", return_value=encoded(build_metadata(binary))):
                 result = T.build_info(binary, pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
-            self.assertEqual(result["main_version"], "(devel)")
+            self.assertEqual(result["main_version"], "v1.0.38-0.20261209084159-40a11e72b290")
             self.assertEqual(result["vcs"]["revision"], M.SOURCE)
             self.assertFalse(result["vcs"]["modified"])
+
+    def test_frozen_module_version_rejects_wrong_base_time_revision_and_dirty_values(self):
+        versions = (
+            "(devel)", "v1.0.37",
+            "v1.0.39-0.20261209084159-40a11e72b290",
+            "v1.0.38-0.20261209084200-40a11e72b290",
+            "v1.0.38-0.20261209084159-" + "b" * 12,
+            "v1.0.38-0.20261209084159-40a11e72b290+dirty",
+            "v1.0.38-0.20261209084159-40a11e72b290+incompatible",
+        )
+        for binary in T.BINARIES:
+            for version in versions:
+                value = build_metadata(binary)
+                value["Main"]["Version"] = version
+                with self.subTest(binary=binary, version=version), patch.object(T, "_PHASE", "plugin-metadata"), \
+                        patch.object(T, "quiet", return_value=encoded(value)):
+                    with self.assertRaises(ValueError) as caught:
+                        T.build_info(binary, pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
+                    self.assertEqual(T.refusal_record(caught.exception),
+                                     {"scope": "pilot-transfer-refusal/v1", "phase": "plugin-metadata",
+                                      "reason": "main-module-version"})
+
+    def test_sealed_version_does_not_replace_exact_source_time_or_clean_checks(self):
+        for key, text, reason in (
+                ("vcs.revision", "b" * 40, "identity-revision"),
+                ("vcs.time", "2026-12-09T08:42:00Z", "vcs-time-value"),
+                ("vcs.modified", "true", "identity-clean")):
+            value = build_metadata("workflow-plugin-github")
+            for row in value["Settings"]:
+                if row["Key"] == key:
+                    row["Value"] = text
+            with self.subTest(key=key), patch.object(T, "_PHASE", "plugin-metadata"), \
+                    patch.object(T, "quiet", return_value=encoded(value)):
+                with self.assertRaises(ValueError) as caught:
+                    T.build_info("workflow-plugin-github", pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
+                self.assertEqual(T.refusal_record(caught.exception),
+                                 {"scope": "pilot-transfer-refusal/v1", "phase": "plugin-metadata", "reason": reason})
+        changed_source = SimpleNamespace(SOURCE="b" * 40)
+        with patch.object(T, "_PHASE", "plugin-metadata"), patch.object(T, "quiet") as quiet:
+            with self.assertRaises(ValueError) as caught:
+                T.build_info("workflow-plugin-github", pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, changed_source)
+            self.assertEqual(T.refusal_record(caught.exception),
+                             {"scope": "pilot-transfer-refusal/v1", "phase": "plugin-metadata",
+                              "reason": "source-identity"})
+            quiet.assert_not_called()
 
     def test_remaining_metadata_predicates_have_fixed_non_disclosing_codes(self):
         marker = "INERT_METADATA_VALUE_DO_NOT_ECHO"
