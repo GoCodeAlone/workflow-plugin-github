@@ -205,6 +205,98 @@ jobs:
           set -euo pipefail
           python3 controller/scripts/pilot_retained_build.py finish \
             "$GITHUB_WORKSPACE/source" "$PILOT_PROOF_ROOT" "$EXPECTED_PREPARED_SHA256"
+      - name: Inspect same-run transfer bytes without publication
+        timeout-minutes: 5
+        env:
+          SAME_RUN_CUSTODY: ${{ steps.bundle.outputs.custody_dir }}
+          GOPROXY: "off"
+          GONOPROXY: none
+          GOVCS: "*:off"
+          GOSUMDB: "off"
+          NO_COLOR: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(go version)" = "go version go1.27.4 linux/amd64"
+          test "$SAME_RUN_CUSTODY" = "$PILOT_PROOF_ROOT/custody"
+          test -d "$PILOT_PROOF_ROOT"
+          test ! -L "$PILOT_PROOF_ROOT"
+          for receipt in pilot-bundle.json qualification.json; do
+            test -f "$SAME_RUN_CUSTODY/$receipt"
+            test ! -L "$SAME_RUN_CUSTODY/$receipt"
+            receipt_bytes=$(stat -c '%s' -- "$SAME_RUN_CUSTODY/$receipt")
+            [[ "$receipt_bytes" =~ ^[0-9]+$ ]]
+            (( 10#$receipt_bytes > 0 && 10#$receipt_bytes <= 4 * 1024 * 1024 ))
+          done
+          bundle_sha=$(sha256sum "$SAME_RUN_CUSTODY/pilot-bundle.json" | awk '{print $1}')
+          qualification_sha=$(sha256sum "$SAME_RUN_CUSTODY/qualification.json" | awk '{print $1}')
+          transfer_dir="$PILOT_PROOF_ROOT/transfer-review"
+          summary="$PILOT_PROOF_ROOT/transfer-inspection-summary.json"
+          test ! -e "$transfer_dir"
+          test ! -L "$transfer_dir"
+          test ! -e "$summary"
+          test ! -L "$summary"
+          if ! python3 controller/scripts/pilot_transfer_review.py \
+            "$GITHUB_WORKSPACE/source" "$SAME_RUN_CUSTODY" "$transfer_dir" \
+            "$bundle_sha" "$qualification_sha" "$WORKFLOW_SOURCE_SHA" "$GITHUB_RUN_ID" \
+            2>/dev/null | head -c 16385 > "$summary"; then
+            printf '%s\n' 'same-run transfer inspection refused' >&2
+            exit 1
+          fi
+          python3 - "$summary" "$transfer_dir" "$bundle_sha" "$qualification_sha" <<'PY'
+          import hashlib, json, os, pathlib, re, sys
+          try:
+              def require(ok):
+                  if not ok:
+                      raise ValueError("refused")
+              def unique(pairs):
+                  value = {}
+                  for key, item in pairs:
+                      require(key not in value)
+                      value[key] = item
+                  return value
+              def bounded(path, limit):
+                  require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= limit)
+                  with path.open("rb") as stream:
+                      data = stream.read(limit + 1)
+                  require(len(data) <= limit)
+                  return data
+              root = pathlib.Path(sys.argv[2])
+              primary = "workflow-plugin-github-linux-amd64.tar.gz"
+              image = "github-actions-runner-job-linux-amd64.oci.tar"
+              expected = {primary, image, "transfer-review.json", "checksums.txt"}
+              value = json.loads(bounded(pathlib.Path(sys.argv[1]), 16384), object_pairs_hook=unique)
+              require(isinstance(value, dict) and set(value) == {
+                  "scope", "manifest_sha256", "files", "disclosure_approved"})
+              require(value["scope"] == "local-transfer-review-only" and value["disclosure_approved"] is False)
+              require(isinstance(value["files"], list) and len(value["files"]) == 4 and set(value["files"]) == expected)
+              require({path.name for path in root.iterdir()} == expected)
+              require(all(path.is_file() and not path.is_symlink() for path in root.iterdir()))
+              manifest_sha = hashlib.sha256(bounded(root / "transfer-review.json", 4 << 20)).hexdigest()
+              require(value["manifest_sha256"] == manifest_sha)
+              checksum_bytes = bounded(root / "checksums.txt", 4096)
+              checks = {}
+              for line in checksum_bytes.decode("ascii").splitlines():
+                  match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+                  require(match is not None and match[2] not in checks)
+                  checks[match[2]] = match[1]
+              require(set(checks) == {primary, image, "transfer-review.json"} and
+                      checks["transfer-review.json"] == manifest_sha)
+              bundle_sha, qualification_sha = sys.argv[3:5]
+              require(re.fullmatch(r"[0-9a-f]{64}", bundle_sha) and
+                      re.fullmatch(r"[0-9a-f]{64}", qualification_sha))
+              controller, run = os.environ["WORKFLOW_SOURCE_SHA"], os.environ["GITHUB_RUN_ID"]
+              require(re.fullmatch(r"[0-9a-f]{40}", controller) and re.fullmatch(r"[1-9][0-9]{0,19}", run))
+              print(json.dumps({
+                  "scope": "same-run-transfer-inspection/v1", "controller_sha": controller, "run_id": run,
+                  "bundle_sha256": bundle_sha, "qualification_sha256": qualification_sha,
+                  "manifest_sha256": manifest_sha, "checksums_sha256": hashlib.sha256(checksum_bytes).hexdigest(),
+                  "primary_archive_sha256": checks[primary], "oci_export_sha256": checks[image],
+                  "disclosure_approved": False, "upload_attempted": False}, sort_keys=True))
+          except Exception:
+              print("same-run transfer summary refused", file=sys.stderr)
+              raise SystemExit(1)
+          PY
       - name: Verify admission and source after build
         run: |
           set -euo pipefail
