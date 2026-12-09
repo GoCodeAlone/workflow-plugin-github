@@ -7,7 +7,10 @@
   "properties": {
     "mode": {
       "type": "string",
-      "enum": ["dispatch_then_wait", "attach_to_queued"]
+      "enum": [
+        "dispatch_then_wait",
+        "attach_to_queued"
+      ]
     },
     "environment": {
       "type": "string",
@@ -45,6 +48,14 @@
       "minLength": 1,
       "maxLength": 256,
       "pattern": "^\\S(?:.*\\S)?$"
+    },
+    "expected_head_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "expected_run_attempt": {
+      "type": "integer",
+      "minimum": 1
     },
     "workflow_run_id": {
       "type": "integer",
@@ -100,6 +111,14 @@
       },
       "uniqueItems": true,
       "maxItems": 64
+    },
+    "expected_runner_group_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expected_repository_id": {
+      "type": "integer",
+      "minimum": 1
     }
   },
   "required": [
@@ -123,22 +142,92 @@
             "const": "attach_to_queued"
           }
         },
-        "required": ["mode"]
+        "required": [
+          "mode"
+        ]
       },
       "then": {
-        "required": ["workflow_run_id", "workflow_job_id"]
+        "required": [
+          "workflow_run_id",
+          "workflow_job_id"
+        ]
       },
       "else": {
         "not": {
           "anyOf": [
             {
-              "required": ["workflow_run_id"]
+              "required": [
+                "workflow_run_id"
+              ]
             },
             {
-              "required": ["workflow_job_id"]
+              "required": [
+                "workflow_job_id"
+              ]
             }
           ]
         }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "expected_head_sha"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ref": {
+            "const": "refs/heads/main"
+          },
+          "mode": {
+            "const": "attach_to_queued"
+          }
+        },
+        "required": [
+          "ref",
+          "expected_run_attempt",
+          "workflow_run_id",
+          "workflow_job_id",
+          "expected_runner_group_id",
+          "expected_repository_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "expected_run_attempt"
+        ]
+      },
+      "then": {
+        "required": [
+          "expected_head_sha"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "expected_runner_group_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "expected_head_sha"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "expected_repository_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "expected_head_sha"
+        ]
       }
     }
   ]

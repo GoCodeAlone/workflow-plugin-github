@@ -24,25 +24,29 @@ const (
 )
 
 type EphemeralRunnerJobRequest struct {
-	Mode                EphemeralRunnerJobMode `json:"mode"`
-	Environment         string                 `json:"environment"`
-	OS                  string                 `json:"os"`
-	WorkerID            string                 `json:"worker_id"`
-	TaskID              string                 `json:"task_id"`
-	Organization        string                 `json:"organization"`
-	Repository          string                 `json:"repository,omitempty"`
-	Workflow            string                 `json:"workflow,omitempty"`
-	Ref                 string                 `json:"ref,omitempty"`
-	WorkflowRunID       int64                  `json:"workflow_run_id,omitempty"`
-	WorkflowJobID       int64                  `json:"workflow_job_id,omitempty"`
-	WorkflowInputs      map[string]string      `json:"workflow_inputs,omitempty"`
-	ArtifactPaths       []string               `json:"artifact_paths,omitempty"`
-	RunnerGroup         string                 `json:"runner_group,omitempty"`
-	RequirePreflight    bool                   `json:"require_preflight,omitempty"`
-	TimeoutSeconds      int                    `json:"timeout_seconds,omitempty"`
-	Timeout             time.Duration          `json:"-"`
-	RequiredRuntimeCaps []string               `json:"required_runtime_caps,omitempty"`
-	RuntimeCaps         []string               `json:"-"`
+	Mode                  EphemeralRunnerJobMode `json:"mode"`
+	Environment           string                 `json:"environment"`
+	OS                    string                 `json:"os"`
+	WorkerID              string                 `json:"worker_id"`
+	TaskID                string                 `json:"task_id"`
+	Organization          string                 `json:"organization"`
+	Repository            string                 `json:"repository,omitempty"`
+	Workflow              string                 `json:"workflow,omitempty"`
+	ExpectedRunnerGroupID int64                  `json:"expected_runner_group_id,omitempty"`
+	ExpectedRepositoryID  int64                  `json:"expected_repository_id,omitempty"`
+	ExpectedHeadSHA       string                 `json:"expected_head_sha,omitempty"`
+	ExpectedRunAttempt    int64                  `json:"expected_run_attempt,omitempty"`
+	Ref                   string                 `json:"ref,omitempty"`
+	WorkflowRunID         int64                  `json:"workflow_run_id,omitempty"`
+	WorkflowJobID         int64                  `json:"workflow_job_id,omitempty"`
+	WorkflowInputs        map[string]string      `json:"workflow_inputs,omitempty"`
+	ArtifactPaths         []string               `json:"artifact_paths,omitempty"`
+	RunnerGroup           string                 `json:"runner_group,omitempty"`
+	RequirePreflight      bool                   `json:"require_preflight,omitempty"`
+	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"`
+	Timeout               time.Duration          `json:"-"`
+	RequiredRuntimeCaps   []string               `json:"required_runtime_caps,omitempty"`
+	RuntimeCaps           []string               `json:"-"`
 }
 
 type EphemeralRunnerJobSpec struct {
