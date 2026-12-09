@@ -180,6 +180,77 @@ class MetadataTests(unittest.TestCase):
                 with patch.object(T, "quiet", return_value=data), self.assertRaises(ValueError):
                     T.build_info("github-runner-provider", pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
 
+    def test_all_selected_metadata_keeps_the_existing_positive_contract(self):
+        for binary in T.BINARIES:
+            with self.subTest(binary=binary), patch.object(T, "quiet", return_value=encoded(build_metadata(binary))):
+                result = T.build_info(binary, pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
+            self.assertEqual(result["main_version"], "(devel)")
+            self.assertEqual(result["vcs"]["revision"], M.SOURCE)
+            self.assertFalse(result["vcs"]["modified"])
+
+    def test_remaining_metadata_predicates_have_fixed_non_disclosing_codes(self):
+        marker = "INERT_METADATA_VALUE_DO_NOT_ECHO"
+        def setting(value, key, text):
+            for row in value["Settings"]:
+                if row["Key"] == key:
+                    row["Value"] = text
+                    return
+            raise AssertionError("fixture setting absent")
+
+        cases = (
+            ("package", lambda v: v.update(Path=marker), "main-package"),
+            ("main-shape", lambda v: v.update(Main=None), "main-module-shape"),
+            ("main-fields", lambda v: v["Main"].update(Unknown=marker), "main-module-shape"),
+            ("main-path", lambda v: v["Main"].update(Path=marker), "main-module-path"),
+            ("main-version", lambda v: v["Main"].update(Version=marker), "main-module-version"),
+            ("vcs-derived-version", lambda v: v["Main"].update(Version="v1.2.4-0.20261209000000-" + "a" * 12),
+             "main-module-version"),
+            ("main-sum", lambda v: v["Main"].update(Sum=marker), "main-module-sum"),
+            ("main-replace", lambda v: v["Main"].update(Replace={}), "main-module-replacement"),
+            ("deps-type", lambda v: v.update(Deps=None), "dependency-inventory"),
+            ("deps-empty", lambda v: v.update(Deps=[]), "dependency-inventory"),
+            ("deps-limit", lambda v: v.update(Deps=[v["Deps"][0]] * 1025), "dependency-inventory"),
+            ("dep-shape", lambda v: v.update(Deps=[None]), "dependency-shape"),
+            ("dep-fields", lambda v: v["Deps"][0].update(Unknown=marker), "dependency-shape"),
+            ("settings-type", lambda v: v.update(Settings=None), "settings-inventory"),
+            ("settings-limit", lambda v: v.update(Settings=[v["Settings"][0]] * 65), "settings-inventory"),
+            ("setting-shape", lambda v: v["Settings"].append(None), "setting-shape"),
+            ("setting-fields", lambda v: v["Settings"][0].update(Unknown=marker), "setting-shape"),
+            ("credential-marker", lambda v: setting(v, "-ldflags", "token=" + marker), "setting-credential"),
+            ("os", lambda v: setting(v, "GOOS", marker), "identity-os"),
+            ("arch", lambda v: setting(v, "GOARCH", marker), "identity-arch"),
+            ("cgo", lambda v: setting(v, "CGO_ENABLED", marker), "identity-cgo"),
+            ("vcs", lambda v: setting(v, "vcs", marker), "identity-vcs"),
+            ("revision", lambda v: setting(v, "vcs.revision", marker), "identity-revision"),
+            ("clean", lambda v: setting(v, "vcs.modified", marker), "identity-clean"),
+            ("time-shape", lambda v: setting(v, "vcs.time", marker), "vcs-time-shape"),
+            ("time-value", lambda v: setting(v, "vcs.time", "2026-13-09T00:00:00Z"), "vcs-time-value"),
+        )
+        for label, change, reason in cases:
+            value = build_metadata("workflow-plugin-github")
+            change(value)
+            with self.subTest(case=label), patch.object(T, "_PHASE", "plugin-metadata"), \
+                    patch.object(T, "quiet", return_value=encoded(value)):
+                with self.assertRaises(ValueError) as caught:
+                    T.build_info("workflow-plugin-github", pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
+                record = T.refusal_record(caught.exception)
+                self.assertEqual(record,
+                                 {"scope": "pilot-transfer-refusal/v1", "phase": "plugin-metadata", "reason": reason})
+                self.assertNotIn(marker, json.dumps(record))
+
+    def test_metadata_duplicate_or_invalid_json_is_a_fixed_refusal(self):
+        marker = "INERT_METADATA_VALUE_DO_NOT_ECHO"
+        for raw in (b'{"Main":null,"Main":null}', ('{"Main":"' + marker).encode()):
+            with self.subTest(raw_length=len(raw)), patch.object(T, "_PHASE", "plugin-metadata"), \
+                    patch.object(T, "quiet", return_value=raw):
+                with self.assertRaises(ValueError) as caught:
+                    T.build_info("workflow-plugin-github", pathlib.Path("unused"), {MOD: VER}, {(MOD, VER): SUM}, M)
+                record = T.refusal_record(caught.exception)
+                self.assertEqual(record,
+                                 {"scope": "pilot-transfer-refusal/v1", "phase": "plugin-metadata",
+                                  "reason": "malformed-json"})
+                self.assertNotIn(marker, json.dumps(record))
+
 class ArchiveTests(unittest.TestCase):
     def test_regular_inventory_and_frozen_generated_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -402,6 +473,10 @@ class RefusalDiagnosticsTests(unittest.TestCase):
              "unavailable", "diagnostic-unavailable"),
             (b"{broken", "unavailable", "diagnostic-unavailable"),
             (b"x" * 4097, "unavailable", "diagnostic-unavailable"),
+        )
+        cases += tuple(
+            (encoded(dict(valid, phase="plugin-metadata", reason=reason)), "plugin-metadata", reason)
+            for reason in sorted(T.REASONS)
         )
         for data, phase, reason in cases:
             with self.subTest(phase=phase, reason=reason), tempfile.TemporaryDirectory() as temp:
