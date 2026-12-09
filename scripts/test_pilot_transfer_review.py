@@ -340,8 +340,81 @@ class AssemblyTests(unittest.TestCase):
             capture_output=True, timeout=5,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, b"")
-        self.assertEqual(result.stderr, b"transfer review refused\n")
+        self.assertEqual(json.loads(result.stdout), {
+            "scope": "pilot-transfer-refusal/v1", "phase": "binding", "reason": "check-refused"})
+        self.assertEqual(result.stderr, b"")
+        self.assertNotIn(value.encode(), result.stdout + result.stderr)
+
+
+class RefusalDiagnosticsTests(unittest.TestCase):
+    def test_exception_values_are_never_reported(self):
+        marker = "INERT_PRIVATE_PATH_OR_CREDENTIAL_DO_NOT_ECHO"
+        cases = (
+            (T.Refusal("tool-failed", marker), "tool-failed"),
+            (ValueError(marker), "check-refused"),
+            (TypeError(marker), "malformed-input"),
+            (FileNotFoundError(marker), "missing-input-or-tool"),
+            (PermissionError(marker), "io-denied"),
+            (json.JSONDecodeError(marker, marker, 0), "malformed-json"),
+            (RuntimeError(marker), "unexpected-error"),
+            (T.Refusal(marker, marker), "unexpected-error"),
+        )
+        for error, reason in cases:
+            with self.subTest(reason=reason), patch.object(T, "_PHASE", "plugin-metadata"):
+                record = T.refusal_record(error)
+                self.assertEqual(record, {"scope": "pilot-transfer-refusal/v1",
+                                          "phase": "plugin-metadata", "reason": reason})
+                self.assertNotIn(marker, json.dumps(record))
+        with patch.object(T, "_PHASE", marker):
+            self.assertEqual(T.refusal_record(ValueError(marker))["phase"], "startup")
+
+    def test_known_check_records_fixed_reason_without_changing_valueerror_contract(self):
+        with patch.object(T, "_PHASE", "modules"):
+            with self.assertRaisesRegex(ValueError, "unknown module or version") as caught:
+                T.need(False, "unknown module or version")
+            self.assertEqual(T.refusal_record(caught.exception),
+                             {"scope": "pilot-transfer-refusal/v1", "phase": "modules",
+                              "reason": "module-not-approved"})
+        self.assertLessEqual(set(T.CHECK_CODES.values()), T.REASONS)
+
+    def test_argument_refusal_is_fixed_and_nonzero(self):
+        result = subprocess.run([sys.executable, str(HERE / "pilot_transfer_review.py")],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(json.loads(result.stdout),
+                         {"scope": "pilot-transfer-refusal/v1", "phase": "startup",
+                          "reason": "invalid-arguments"})
+
+    def test_workflow_forwarder_emits_only_allowed_enums(self):
+        workflow = (HERE.parent / ".github/workflows/pilot-retained-build.yml").read_text()
+        marker = "            python3 - \"$summary\" <<'PY_REFUSAL'\n"
+        body = workflow.split(marker, 1)[1].split("          PY_REFUSAL\n", 1)[0]
+        body = "\n".join(line[10:] for line in body.splitlines()) + "\n"
+        marker = "INERT_PRIVATE_PATH_OR_CREDENTIAL_DO_NOT_ECHO"
+        valid = {"scope": "pilot-transfer-refusal/v1", "phase": "tools", "reason": "tool-failed"}
+        cases = (
+            (encoded(valid), "tools", "tool-failed"),
+            (encoded(dict(valid, phase=marker)), "unavailable", "diagnostic-unavailable"),
+            (encoded(dict(valid, reason=marker)), "unavailable", "diagnostic-unavailable"),
+            (encoded(dict(valid, raw_stderr=marker)), "unavailable", "diagnostic-unavailable"),
+            (b'{"scope":"pilot-transfer-refusal/v1","phase":"tools","phase":"tools","reason":"tool-failed"}',
+             "unavailable", "diagnostic-unavailable"),
+            (b"{broken", "unavailable", "diagnostic-unavailable"),
+            (b"x" * 4097, "unavailable", "diagnostic-unavailable"),
+        )
+        for data, phase, reason in cases:
+            with self.subTest(phase=phase, reason=reason), tempfile.TemporaryDirectory() as temp:
+                path = pathlib.Path(temp) / "refusal.json"
+                path.write_bytes(data)
+                result = subprocess.run([sys.executable, "-", str(path)], input=body.encode(),
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr,
+                                 ("same-run transfer inspection refused phase=" + phase +
+                                  " reason=" + reason + "\n").encode())
+                self.assertNotIn(marker.encode(), result.stdout + result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
