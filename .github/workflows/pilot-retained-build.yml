@@ -1,0 +1,237 @@
+name: Frozen-source pilot retained build
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_controller_sha:
+        description: Exact reviewed main workflow commit (40 lowercase hex)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  retained-build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    env:
+      EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
+      WORKFLOW_SOURCE_SHA: ${{ github.workflow_sha }}
+      WORKFLOW_SOURCE_REF: ${{ github.workflow_ref }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+      REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+      ARTIFACT_SOURCE: 40a11e72b290a71f3df6947314af117a4e723c97
+      ARTIFACT_TREE: ac4a29a9279f35c31df3f77a8563fefd965a78ab
+      GOWORK: "off"
+      GOENV: "off"
+      GOTOOLCHAIN: local
+      GOFLAGS: ""
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: 1536MiB
+      PYTHONDONTWRITEBYTECODE: "1"
+      GOPRIVATE: github.com/GoCodeAlone/*
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: "1"
+      GIT_CONFIG_COUNT: "0"
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_ASKPASS: /bin/false
+    steps:
+      - name: Admit canonical manual request before resources or setup
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "${GITHUB_REF_PROTECTED:-}" = "true"
+          test "$GITHUB_REPOSITORY" = "GoCodeAlone/workflow-plugin-github"
+          test "$REPOSITORY_ID" = "1166334892"
+          test "$REPOSITORY_PRIVATE" = "false"
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          [[ "$EXPECTED_CONTROLLER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_CONTROLLER_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_REF" = "GoCodeAlone/workflow-plugin-github/.github/workflows/pilot-retained-build.yml@refs/heads/main"
+      - name: Require initial disk headroom
+        run: |
+          set -euo pipefail
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 8 * 1024 * 1024 ))
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 40a11e72b290a71f3df6947314af117a4e723c97
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind controller and frozen source
+        run: |
+          set -euo pipefail
+          test "$(git -C controller rev-parse HEAD)" = "$EXPECTED_CONTROLLER_SHA"
+          test -z "$(git -C controller status --porcelain=v1 --untracked-files=all)"
+          git -C controller merge-base --is-ancestor "$ARTIFACT_SOURCE" HEAD
+          test "$(git -C source rev-parse HEAD)" = "$ARTIFACT_SOURCE"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$ARTIFACT_TREE"
+          test -z "$(git -C source status --porcelain=v1 --untracked-files=all)"
+      - name: Run inert receipt archive and OCI controls
+        run: python3 controller/scripts/test_pilot_retained_build.py
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install checksum-pinned GoReleaser for offline snapshot proof
+        timeout-minutes: 3
+        env:
+          GORELEASER_VERSION: 2.20.5
+          GORELEASER_SHA256: ec0820f23721d75a7ab89286ef21d5bcc4693c499c8a4e2872de34bc7289fa7f
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(go version)" = "go version go1.27.4 linux/amd64"
+          tool_root=$(mktemp -d "$RUNNER_TEMP/archive-proof-tool.XXXXXXXX")
+          archive="$tool_root/goreleaser.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 120 \
+            "https://github.com/goreleaser/goreleaser/releases/download/v$GORELEASER_VERSION/goreleaser_Linux_x86_64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$GORELEASER_SHA256" "$archive" | sha256sum -c -
+          python3 - "$archive" "$tool_root/goreleaser" <<'PY'
+          import os, shutil, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              entries = archive.getmembers()
+              selected = [entry for entry in entries if entry.name == "goreleaser"]
+              if len(entries) > 4096 or len(selected) != 1:
+                  raise SystemExit("missing or duplicate GoReleaser executable")
+              member = selected[0]
+              if not member.isfile() or not 0 < member.size <= 256 << 20:
+                  raise SystemExit("invalid GoReleaser executable")
+              with archive.extractfile(member) as source, open(sys.argv[2], "xb") as output:
+                  shutil.copyfileobj(source, output)
+                  if output.tell() != member.size:
+                      raise SystemExit("incomplete GoReleaser executable")
+          os.chmod(sys.argv[2], 0o700)
+          PY
+          printf '%s\n' "$tool_root" >> "$GITHUB_PATH"
+          NO_COLOR=1 "$tool_root/goreleaser" --version > "$tool_root/version.txt"
+          cat "$tool_root/version.txt"
+          python3 - "$tool_root/version.txt" <<'PY'
+          import pathlib, sys
+          versions = [line.split(":", 1)[1].strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.startswith("GitVersion:")]
+          if versions != ["2.20.5"]:
+              raise SystemExit("installed GoReleaser version differs")
+          PY
+      - name: Prepare unchanged module closure
+        timeout-minutes: 12
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARTIFACT_SOURCE"
+          go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Build and qualify fresh matched archives once
+        id: archive
+        timeout-minutes: 28
+        working-directory: source
+        env:
+          GOPROXY: "off"
+          GONOPROXY: none
+          GOVCS: "*:off"
+          GOSUMDB: "off"
+          NO_COLOR: "1"
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 8 * 1024 * 1024 ))
+          proof_root=$(mktemp -d "$RUNNER_TEMP/pilot-retained.XXXXXXXX")
+          printf 'PILOT_PROOF_ROOT=%s\n' "$proof_root" >> "$GITHUB_ENV"
+          export GITHUB_PACKAGING_PROOF_DIR="$proof_root"
+          status=0
+          go test -json -p=2 -count=1 -timeout=25m \
+            -run '^TestGitHubCLIReleaseArchiveLinuxAMD64$' . \
+            > "$proof_root/events.jsonl" 2> "$proof_root/test.stderr" || status=$?
+          cat "$proof_root/events.jsonl"
+          cat "$proof_root/test.stderr" >&2
+          test "$status" = "0"
+          python3 "$GITHUB_WORKSPACE/controller/scripts/pilot_retained_build.py" \
+            prepare "$PWD" "$proof_root"
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        id: buildx
+        with:
+          cleanup: true
+      - name: Export same-member runner image locally
+        timeout-minutes: 18
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+          PRIMARY_ARCHIVE_SHA256: ${{ steps.archive.outputs.archive_sha256 }}
+          RUNNER_SHA256: ${{ steps.archive.outputs.runner_sha256 }}
+        run: |
+          set -euo pipefail
+          # Cold image construction uses the unchanged recipe's public downloads.
+          # It never runs the image, compiles Go, loads an image, or pushes a tag.
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          test -n "$docker_root"
+          for volume in "$PILOT_PROOF_ROOT" "$docker_root"; do
+            free_kib=$(df -Pk "$volume" | awk 'NR == 2 { print $4 }')
+            [[ "$free_kib" =~ ^[0-9]+$ ]]
+            (( 10#$free_kib >= 8 * 1024 * 1024 ))
+          done
+          docker buildx build --builder "$BUILDER" --platform linux/amd64 \
+            --build-arg RUNNER_JOB_BINARY=dist/github-actions-runner-job-linux-amd64 \
+            --label "org.opencontainers.image.revision=$ARTIFACT_SOURCE" \
+            --label "io.gocodealone.pilot.archive-sha256=$PRIMARY_ARCHIVE_SHA256" \
+            --label "io.gocodealone.pilot.runner-sha256=$RUNNER_SHA256" \
+            --output "type=oci,dest=$PILOT_PROOF_ROOT/runner.oci.tar,compression=gzip,force-compression=true" \
+            "$PILOT_PROOF_ROOT/image-context"
+      - name: Verify actual OCI bytes and assemble qualified custody set
+        id: bundle
+        timeout-minutes: 5
+        env:
+          EXPECTED_PREPARED_SHA256: ${{ steps.archive.outputs.prepared_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 controller/scripts/pilot_retained_build.py finish \
+            "$GITHUB_WORKSPACE/source" "$PILOT_PROOF_ROOT" "$EXPECTED_PREPARED_SHA256"
+      - name: Recheck admission before any custody
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "${GITHUB_REF_PROTECTED:-}" = "true"
+          test "$GITHUB_REPOSITORY" = "GoCodeAlone/workflow-plugin-github"
+          test "$REPOSITORY_ID" = "1166334892"
+          test "$REPOSITORY_PRIVATE" = "false"
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          test "$EXPECTED_CONTROLLER_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_SOURCE_REF" = "GoCodeAlone/workflow-plugin-github/.github/workflows/pilot-retained-build.yml@refs/heads/main"
+          test "$(git -C controller rev-parse HEAD)" = "$EXPECTED_CONTROLLER_SHA"
+          test -z "$(git -C controller status --porcelain=v1 --untracked-files=all)"
+          test "$(git -C source rev-parse HEAD)" = "$ARTIFACT_SOURCE"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$ARTIFACT_TREE"
+          test -z "$(git -C source status --porcelain=v1 --untracked-files=all)"
+      - name: Retain qualified public pilot payloads
+        # Deliberate public disclosure requires separate exact-source review.
+        if: ${{ false }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pilot-linux-amd64-40a11e72-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.bundle.outputs.custody_dir }}/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          include-hidden-files: false
+          overwrite: false
