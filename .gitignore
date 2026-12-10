@@ -1,2 +1,3 @@
 bin/
 .goreleaser-rendered-*
+/dist/
