@@ -792,7 +792,17 @@ func (c *httpGitHubRunnerClient) DispatchWorkflow(ctx context.Context, owner, re
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/actions/workflows/%s/dispatches", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(workflow))
 	body := githubWorkflowDispatchRequest{Ref: ref, Inputs: inputs}
 	var out GitHubWorkflowDispatch
-	if err := c.do(ctx, http.MethodPost, endpoint, body, token, http.StatusOK, &out); err != nil {
+	client := c.httpClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	// Dispatch is non-idempotent. Refuse redirect replay without changing the
+	// shared client's verification, cleanup, or other request behavior.
+	dispatchClient := *client
+	dispatchClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("GitHub workflow dispatch redirects are forbidden")
+	}
+	if _, err := c.doRawAllowedWithClient(ctx, http.MethodPost, endpoint, body, token, []int{http.StatusOK}, &out, &dispatchClient); err != nil {
 		return GitHubWorkflowDispatch{}, err
 	}
 	if out.WorkflowRunID <= 0 || strings.TrimSpace(out.RunURL) == "" || strings.TrimSpace(out.HTMLURL) == "" {
@@ -913,6 +923,10 @@ func (c *httpGitHubRunnerClient) doRunnerDelete(ctx context.Context, endpoint, t
 }
 
 func (c *httpGitHubRunnerClient) doRawAllowed(ctx context.Context, method, endpoint string, body any, token string, wantStatuses []int, out any) (http.Header, error) {
+	return c.doRawAllowedWithClient(ctx, method, endpoint, body, token, wantStatuses, out, c.httpClient)
+}
+
+func (c *httpGitHubRunnerClient) doRawAllowedWithClient(ctx context.Context, method, endpoint string, body any, token string, wantStatuses []int, out any, client *http.Client) (http.Header, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("github token is required")
 	}
@@ -935,7 +949,6 @@ func (c *httpGitHubRunnerClient) doRawAllowed(ctx context.Context, method, endpo
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := c.httpClient
 	if client == nil {
 		client = http.DefaultClient
 	}
