@@ -10,7 +10,7 @@
           "path": "schemas/github-runner-provider.schema.json"
         },
         {
-          "ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1",
+          "ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2",
           "path": "schemas/github-runner-ephemeral-job-input.schema.json"
         },
         {

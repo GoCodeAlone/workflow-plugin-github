@@ -98,16 +98,18 @@ type GitHubRunnerJITRegistration struct {
 }
 
 type GitHubRunnerProviderPreflightRequest struct {
-	ExpectedRunnerGroupID int64
-	ExpectedRepositoryID  int64
-	ExpectedHeadSHA       string
-	Organization          string
-	Repository            string
-	Workflow              string
-	Ref                   string
-	RunnerName            string
-	RunnerGroup           string
-	Labels                []string
+	ExpectedRunnerGroupID   int64
+	ExpectedRepositoryID    int64
+	ExpectedHeadSHA         string
+	DispatchContract        string
+	ApprovedDispatchHeadSHA string
+	Organization            string
+	Repository              string
+	Workflow                string
+	Ref                     string
+	RunnerName              string
+	RunnerGroup             string
+	Labels                  []string
 }
 
 type GitHubRunnerProviderPreflight struct {
@@ -326,6 +328,9 @@ func (c *httpGitHubRunnerClient) GetOrgRunner(ctx context.Context, organization 
 }
 
 func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRunnerProviderPreflightRequest, token string) (GitHubRunnerProviderPreflight, error) {
+	if err := validateApprovedDispatchPreflight(req, nil); err != nil {
+		return GitHubRunnerProviderPreflight{}, err
+	}
 	if req.ExpectedHeadSHA == "" && (req.ExpectedRunnerGroupID != 0 || req.ExpectedRepositoryID != 0) {
 		return GitHubRunnerProviderPreflight{}, errors.New("incomplete strict identity")
 	}
@@ -342,6 +347,9 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 		if req.Repository == "" || req.Workflow == "" || req.RunnerGroup == "" {
 			return GitHubRunnerProviderPreflight{}, errors.New("strict preflight identity is required")
 		}
+	}
+	if req.DispatchContract != "" && (req.Repository == "" || req.Workflow == "" || req.RunnerGroup == "") {
+		return GitHubRunnerProviderPreflight{}, errors.New("approved dispatch preflight identity is required")
 	}
 	repositoryName := ""
 	resolvedWorkflowPath := ""
@@ -415,6 +423,9 @@ func (c *httpGitHubRunnerClient) PreflightOrg(ctx context.Context, req GitHubRun
 			actionsEnabled = actionsEnabled && workflowAndRefAllowed
 			resolvedWorkflowPath = workflowPath
 			resolvedRefSHA = resolvedSHA
+			if req.DispatchContract != "" && (!workflowAndRefAllowed || resolvedSHA != req.ApprovedDispatchHeadSHA) {
+				return GitHubRunnerProviderPreflight{}, errors.New("approved dispatch preflight revision drift")
+			}
 			if req.ExpectedHeadSHA != "" {
 				if !workflowAndRefAllowed || resolvedSHA != req.ExpectedHeadSHA {
 					return GitHubRunnerProviderPreflight{}, errors.New("strict preflight revision drift")
@@ -1293,6 +1304,10 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 			"expires_at": token.ExpiresAt.Format(time.RFC3339),
 		}, nil
 	case "org_jit_config":
+		contract, approvedSHA, err := approvedDispatchMethodArgs(args, false)
+		if err != nil {
+			return nil, err
+		}
 		organization, err := organizationArg(args)
 		if err != nil {
 			return nil, err
@@ -1324,28 +1339,46 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if err := validateJITRunnerIdentity(workflow, ref, runnerName, runnerGroup, labels); err != nil {
 			return nil, err
 		}
+		// Controlled attachment authority cannot authorize an auto-dispatch.
+		if contract != "" && m.controlledDispatch != nil {
+			return nil, errors.New("approved dispatch is unavailable for controlled attachment")
+		}
+		preflightRequest := GitHubRunnerProviderPreflightRequest{
+			DispatchContract:        contract,
+			ApprovedDispatchHeadSHA: approvedSHA,
+			Organization:            organization,
+			Repository:              repository,
+			Workflow:                workflow,
+			ExpectedHeadSHA:         stringArg(args, "expected_head_sha"),
+			ExpectedRunnerGroupID:   strictIDArg(args, "expected_runner_group_id"),
+			ExpectedRepositoryID:    strictIDArg(args, "expected_repository_id"),
+			Ref:                     ref,
+			RunnerName:              runnerName,
+			RunnerGroup:             runnerGroup,
+			Labels:                  labels,
+		}
+		if err := validateApprovedDispatchPreflight(preflightRequest, nil); err != nil {
+			return nil, err
+		}
+		if contract != "" {
+			if _, ok := m.client.(approvedWorkflowDispatcher); !ok {
+				return nil, errors.New("client does not support approved dispatch")
+			}
+		}
 		if m.controlledDispatch != nil {
 			if err := m.controlledDispatch.authorize(ctx, m, args); err != nil {
 				return nil, err
 			}
 		}
-		preflight, err := m.client.PreflightOrg(ctx, GitHubRunnerProviderPreflightRequest{
-			Organization:          organization,
-			Repository:            repository,
-			Workflow:              workflow,
-			ExpectedHeadSHA:       stringArg(args, "expected_head_sha"),
-			ExpectedRunnerGroupID: strictIDArg(args, "expected_runner_group_id"),
-			ExpectedRepositoryID:  strictIDArg(args, "expected_repository_id"),
-			Ref:                   ref,
-			RunnerName:            runnerName,
-			RunnerGroup:           runnerGroup,
-			Labels:                labels,
-		}, m.config.Token)
+		preflight, err := m.client.PreflightOrg(ctx, preflightRequest, m.config.Token)
 		if err != nil {
 			return nil, err
 		}
 		if !preflight.ActionsEnabled || !preflight.SelfHostedAllowed || preflight.RunnerGroupID <= 0 || strings.TrimSpace(preflight.ResolvedWorkflowPath) == "" || !isFullGitSHA(preflight.ResolvedRefSHA) || len(preflight.ConflictingLabels) > 0 {
 			return nil, fmt.Errorf("organization runner JIT preflight rejected: actions_enabled=%t self_hosted_allowed=%t runner_group_id=%d conflicts=%d", preflight.ActionsEnabled, preflight.SelfHostedAllowed, preflight.RunnerGroupID, len(preflight.ConflictingLabels))
+		}
+		if err := validateApprovedDispatchPreflight(preflightRequest, &preflight); err != nil {
+			return nil, err
 		}
 		if err := m.ensureJITOwnershipJournalWritable(); err != nil {
 			return nil, fmt.Errorf("verify JIT ownership journal: %w", err)
@@ -1488,6 +1521,10 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		}
 		return preflightMap(preflight), nil
 	case "dispatch_workflow":
+		contract, approvedSHA, err := approvedDispatchMethodArgs(args, true)
+		if err != nil {
+			return nil, err
+		}
 		owner, repo, repository, err := repositoryArg(args)
 		if err != nil {
 			return nil, err
@@ -1504,7 +1541,16 @@ func (m *githubRunnerProviderModule) invokeMethod(ctx context.Context, method st
 		if err != nil {
 			return nil, fmt.Errorf("inputs: %w", err)
 		}
-		dispatch, err := m.client.DispatchWorkflow(ctx, owner, repo, workflow, ref, inputs, stringArg(args, "expected_workflow_path"), stringArg(args, "expected_head_sha"), m.config.Token)
+		var dispatch GitHubWorkflowDispatch
+		if contract != "" {
+			client, ok := m.client.(approvedWorkflowDispatcher)
+			if !ok {
+				return nil, errors.New("client does not support approved dispatch")
+			}
+			dispatch, err = client.DispatchApprovedWorkflow(ctx, owner, repo, workflow, ref, inputs, stringArg(args, "expected_workflow_path"), contract, approvedSHA, m.config.Token)
+		} else {
+			dispatch, err = m.client.DispatchWorkflow(ctx, owner, repo, workflow, ref, inputs, stringArg(args, "expected_workflow_path"), stringArg(args, "expected_head_sha"), m.config.Token)
+		}
 		if err != nil && (!errors.Is(err, errWorkflowDispatchVerificationUncertain) || dispatch.WorkflowRunID <= 0) {
 			return nil, err
 		}
@@ -1755,21 +1801,24 @@ func (m *githubRunnerProviderModule) handleOrgRegistrationToken(w http.ResponseW
 
 func (m *githubRunnerProviderModule) handleOrgJITConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Repository            string   `json:"repository"`
-		Workflow              string   `json:"workflow"`
-		ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
-		ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
-		ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
-		Ref                   string   `json:"ref"`
-		RunnerName            string   `json:"runner_name"`
-		RunnerGroup           string   `json:"runner_group"`
-		Labels                []string `json:"labels"`
+		DispatchContract        json.RawMessage `json:"dispatch_contract,omitempty"`
+		ApprovedDispatchHeadSHA json.RawMessage `json:"approved_dispatch_head_sha,omitempty"`
+		Repository              string          `json:"repository"`
+		Workflow                string          `json:"workflow"`
+		ExpectedRunnerGroupID   int64           `json:"expected_runner_group_id,omitempty"`
+		ExpectedRepositoryID    int64           `json:"expected_repository_id,omitempty"`
+		ExpectedHeadSHA         string          `json:"expected_head_sha,omitempty"`
+		Ref                     string          `json:"ref"`
+		RunnerName              string          `json:"runner_name"`
+		RunnerGroup             string          `json:"runner_group"`
+		Labels                  []string        `json:"labels"`
 	}
-	if err := decodeProviderRequest(w, r, &req); err != nil {
+	protected, err := decodeApprovedDispatchProviderRequest(w, r, &req, true)
+	if err != nil {
 		writeProviderError(w, http.StatusBadRequest, fmt.Errorf("decode request: %w", err))
 		return
 	}
-	out, err := m.invokeMethod(r.Context(), "org_jit_config", map[string]any{
+	args := withApprovedDispatchArgs(map[string]any{
 		"organization":             r.PathValue("organization"),
 		"repository":               req.Repository,
 		"workflow":                 req.Workflow,
@@ -1781,7 +1830,15 @@ func (m *githubRunnerProviderModule) handleOrgJITConfig(w http.ResponseWriter, r
 		"runner_group":             req.RunnerGroup,
 		"labels":                   req.Labels,
 		"provider_token":           bearerToken(r),
-	})
+	}, req.DispatchContract, req.ApprovedDispatchHeadSHA)
+	if protected {
+		// The raw gate proved these fields absent. Remove only defaults
+		// introduced by this handler; supplied attachment fields refuse.
+		delete(args, "expected_head_sha")
+		delete(args, "expected_runner_group_id")
+		delete(args, "expected_repository_id")
+	}
+	out, err := m.invokeMethod(r.Context(), "org_jit_config", args)
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
 		return
@@ -1889,16 +1946,18 @@ func (m *githubRunnerProviderModule) handleOrgPreflight(w http.ResponseWriter, r
 
 func (m *githubRunnerProviderModule) handleDispatchWorkflow(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Ref                  string            `json:"ref"`
-		Inputs               map[string]string `json:"inputs,omitempty"`
-		ExpectedWorkflowPath string            `json:"expected_workflow_path"`
-		ExpectedHeadSHA      string            `json:"expected_head_sha"`
+		DispatchContract        json.RawMessage   `json:"dispatch_contract,omitempty"`
+		ApprovedDispatchHeadSHA json.RawMessage   `json:"approved_dispatch_head_sha,omitempty"`
+		Ref                     string            `json:"ref"`
+		Inputs                  map[string]string `json:"inputs,omitempty"`
+		ExpectedWorkflowPath    string            `json:"expected_workflow_path"`
+		ExpectedHeadSHA         string            `json:"expected_head_sha"`
 	}
-	if err := decodeProviderRequest(w, r, &req); err != nil {
+	if _, err := decodeApprovedDispatchProviderRequest(w, r, &req, false); err != nil {
 		writeProviderError(w, http.StatusBadRequest, fmt.Errorf("decode request: %w", err))
 		return
 	}
-	out, err := m.invokeMethod(r.Context(), "dispatch_workflow", map[string]any{
+	out, err := m.invokeMethod(r.Context(), "dispatch_workflow", withApprovedDispatchArgs(map[string]any{
 		"repository":             r.PathValue("owner") + "/" + r.PathValue("repo"),
 		"workflow":               r.PathValue("workflow"),
 		"ref":                    req.Ref,
@@ -1906,7 +1965,7 @@ func (m *githubRunnerProviderModule) handleDispatchWorkflow(w http.ResponseWrite
 		"expected_workflow_path": req.ExpectedWorkflowPath,
 		"expected_head_sha":      req.ExpectedHeadSHA,
 		"provider_token":         bearerToken(r),
-	})
+	}, req.DispatchContract, req.ApprovedDispatchHeadSHA))
 	if err != nil {
 		writeProviderError(w, providerErrorStatus(err), err)
 		return
@@ -2637,26 +2696,36 @@ func ephemeralRunnerJobRequestFromArgs(args map[string]any) (EphemeralRunnerJobR
 	if err != nil {
 		return EphemeralRunnerJobRequest{}, fmt.Errorf("workflow_inputs: %w", err)
 	}
-	return EphemeralRunnerJobRequest{
-		ExpectedHeadSHA:       stringArg(args, "expected_head_sha"),
-		ExpectedRunnerGroupID: strictIDArg(args, "expected_runner_group_id"),
-		ExpectedRepositoryID:  strictIDArg(args, "expected_repository_id"),
-		ExpectedRunAttempt:    strictIDArg(args, "expected_run_attempt"),
-		WorkflowRunID:         strictIDArg(args, "workflow_run_id"),
-		WorkflowJobID:         strictIDArg(args, "workflow_job_id"),
-		Mode:                  EphemeralRunnerJobMode(stringArg(args, "mode")),
-		Environment:           stringArg(args, "environment"),
-		OS:                    stringArg(args, "os"),
-		WorkerID:              stringArg(args, "worker_id"),
-		TaskID:                stringArg(args, "task_id"),
-		Organization:          organization,
-		Repository:            stringArg(args, "repository"),
-		Workflow:              stringArg(args, "workflow"),
-		Ref:                   stringArg(args, "ref"),
-		WorkflowInputs:        workflowInputs,
-		RunnerGroup:           stringArg(args, "runner_group"),
-		RequiredRuntimeCaps:   requiredRuntimeCaps,
-	}, nil
+	contract, approvedSHA, err := approvedDispatchArgs(args)
+	if err != nil {
+		return EphemeralRunnerJobRequest{}, err
+	}
+	req := EphemeralRunnerJobRequest{
+		DispatchContract:        contract,
+		ApprovedDispatchHeadSHA: approvedSHA,
+		ExpectedHeadSHA:         stringArg(args, "expected_head_sha"),
+		ExpectedRunnerGroupID:   strictIDArg(args, "expected_runner_group_id"),
+		ExpectedRepositoryID:    strictIDArg(args, "expected_repository_id"),
+		ExpectedRunAttempt:      strictIDArg(args, "expected_run_attempt"),
+		WorkflowRunID:           strictIDArg(args, "workflow_run_id"),
+		WorkflowJobID:           strictIDArg(args, "workflow_job_id"),
+		Mode:                    EphemeralRunnerJobMode(stringArg(args, "mode")),
+		Environment:             stringArg(args, "environment"),
+		OS:                      stringArg(args, "os"),
+		WorkerID:                stringArg(args, "worker_id"),
+		TaskID:                  stringArg(args, "task_id"),
+		Organization:            organization,
+		Repository:              stringArg(args, "repository"),
+		Workflow:                stringArg(args, "workflow"),
+		Ref:                     stringArg(args, "ref"),
+		WorkflowInputs:          workflowInputs,
+		RunnerGroup:             stringArg(args, "runner_group"),
+		RequiredRuntimeCaps:     requiredRuntimeCaps,
+	}
+	if err := ValidateApprovedDispatchRequest(req); err != nil {
+		return EphemeralRunnerJobRequest{}, err
+	}
+	return req, nil
 }
 
 func stringArg(args map[string]any, key string) string {

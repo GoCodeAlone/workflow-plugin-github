@@ -17,8 +17,8 @@
   "operations": [
     {
       "id": "ephemeral_runner_job",
-      "input_schema_ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1",
-      "input_schema_digest": "sha256:82e9c1c2d953c7aa8842201a65ff026502550768921c12c3b12003cf16cd451e",
+      "input_schema_ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2",
+      "input_schema_digest": "sha256:1e361fb2cfebf8dab7a06accdf5e7c20da22e3feb7fba225da2d90ed637d1e6e",
       "output_schema_ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1",
       "output_schema_digest": "sha256:4b58e558d985133517d9a4f1862afb4673cb821d2f61249b4c61c573b38309cd",
       "artifacts": ["github-runner-proof.json", "github-workload-outputs.tar.gz"],

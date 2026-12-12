@@ -21,7 +21,7 @@ const (
 	GitHubRunnerContractPath     = "contracts/github-runner-provider.json"
 	GitHubRunnerConfigSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/v1"
 	GitHubRunnerConfigSchemaPath = "schemas/github-runner-provider.schema.json"
-	GitHubRunnerInputSchemaRef   = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1"
+	GitHubRunnerInputSchemaRef   = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2"
 	GitHubRunnerInputSchemaPath  = "schemas/github-runner-ephemeral-job-input.schema.json"
 	GitHubRunnerOutputSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1"
 	GitHubRunnerOutputSchemaPath = "schemas/github-runner-ephemeral-job-output.schema.json"
