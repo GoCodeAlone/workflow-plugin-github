@@ -14,7 +14,7 @@ func TestLoadCatalogDiscoversReleasedGitHubRunnerContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load provider contract catalog: %v", err)
 	}
-	if catalog.Version != "1" || len(catalog.Contracts) != 1 {
+	if catalog.Version != "1" || len(catalog.Contracts) != 2 {
 		t.Fatalf("provider contract catalog = %+v", catalog)
 	}
 	ref := catalog.Contracts[0]
@@ -147,6 +147,8 @@ func releasedCatalogFS(t *testing.T) fstest.MapFS {
 	for _, name := range []string{
 		CatalogPath,
 		GitHubRunnerContractPath,
+		GitHubRunnerApprovedDispatchContractPath,
+		GitHubRunnerApprovedDispatchInputSchemaPath,
 		GitHubRunnerConfigSchemaPath,
 		GitHubRunnerInputSchemaPath,
 		GitHubRunnerOutputSchemaPath,

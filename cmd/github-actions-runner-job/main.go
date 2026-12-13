@@ -31,6 +31,7 @@ import (
 	compute "github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
 	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
 	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
 )
 
 const (
@@ -212,43 +213,69 @@ func (e dynamicProviderEnvelope) validate() error {
 	if strings.TrimSpace(e.Operation) != providerOperation {
 		return fmt.Errorf("operation must be %q", providerOperation)
 	}
-	if err := validateProviderConfig(e.ProviderConfig); err != nil {
+	config, err := decodeProviderConfig(e.ProviderConfig)
+	if err != nil {
 		return err
 	}
 	if len(e.Input) == 0 || !json.Valid(e.Input) {
 		return fmt.Errorf("input must be valid JSON")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(e.Input, &fields)
+	_, hasContract := fields["dispatch_contract"]
+	_, hasApproval := fields["approved_dispatch_head_sha"]
+	if config.ContractID == providercontract.GitHubRunnerApprovedDispatchContractID || hasContract || hasApproval {
+		if err := internal.ValidateApprovedDispatchInputJSON(e.Input); err != nil {
+			return err
+		}
+		// Bind protected input before sidecar setup or JIT. Ordinary v1 input
+		// retains its existing decoder/validation order immediately afterward.
+		if err := githubplugin.ValidateEphemeralRunnerJobInputForContract(config.ContractID, e.Input); err != nil {
+			return fmt.Errorf("provider contract/input mismatch: %w", err)
+		}
+	}
 	return nil
 }
 
 func validateProviderConfig(raw json.RawMessage) error {
+	_, err := decodeProviderConfig(raw)
+	return err
+}
+
+func decodeProviderConfig(raw json.RawMessage) (compute.ProviderConfig, error) {
 	if len(raw) == 0 || !json.Valid(raw) {
-		return fmt.Errorf("provider_config must be valid JSON")
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config must be valid JSON")
 	}
 	var config compute.ProviderConfig
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
-		return fmt.Errorf("decode provider_config: %w", err)
+	if err := decodeExactlyOneJSON(decoder, &config); err != nil {
+		return compute.ProviderConfig{}, fmt.Errorf("decode provider_config: %w", err)
 	}
 	if config == (compute.ProviderConfig{}) {
-		return fmt.Errorf("provider_config is required")
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config is required")
 	}
 	if err := config.Validate(); err != nil {
-		return fmt.Errorf("validate provider_config: %w", err)
+		return compute.ProviderConfig{}, fmt.Errorf("validate provider_config: %w", err)
 	}
-	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || config.ContractID != "github.runner_provider.v1" {
-		return fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner contract github.runner_provider.v1")
+	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || (config.ContractID != providercontract.GitHubRunnerContractID && config.ContractID != providercontract.GitHubRunnerApprovedDispatchContractID) {
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner and an explicitly supported contract")
 	}
-	return nil
+	return config, nil
 }
 
 func decodeEphemeralRunnerRequest(input json.RawMessage) (internal.EphemeralRunnerJobRequest, error) {
+	if err := internal.ValidateApprovedDispatchInputJSON(input); err != nil {
+		return internal.EphemeralRunnerJobRequest{}, err
+	}
 	var req internal.EphemeralRunnerJobRequest
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		return internal.EphemeralRunnerJobRequest{}, fmt.Errorf("decode ephemeral runner request: %w", err)
+	}
+	if err := internal.ValidateApprovedDispatchRequest(req); err != nil {
+		return internal.EphemeralRunnerJobRequest{}, err
 	}
 	if req.TimeoutSeconds < 0 {
 		return internal.EphemeralRunnerJobRequest{}, fmt.Errorf("timeout_seconds must not be negative")
@@ -290,7 +317,13 @@ func decodeEphemeralRunnerRequest(input json.RawMessage) (internal.EphemeralRunn
 	} else {
 		req.Timeout = defaultRunnerJobTimeout
 	}
-	if err := githubplugin.ValidateEphemeralRunnerJobInput(input); err != nil {
+	// Spec-only input has no provider envelope and never starts a runner. Runtime
+	// input has already been bound to its explicit contract by envelope.validate.
+	contractID := providercontract.GitHubRunnerContractID
+	if req.DispatchContract != "" {
+		contractID = providercontract.GitHubRunnerApprovedDispatchContractID
+	}
+	if err := githubplugin.ValidateEphemeralRunnerJobInputForContract(contractID, input); err != nil {
 		return internal.EphemeralRunnerJobRequest{}, fmt.Errorf("validate ephemeral runner input schema: %w", err)
 	}
 	return req, nil
@@ -464,19 +497,25 @@ func providerCertificatePool(caPEM []byte, loadSystemRoots func() (*x509.CertPoo
 }
 
 func (c *providerSidecarClient) orgJITConfig(ctx context.Context, req internal.EphemeralRunnerJobRequest, spec internal.EphemeralRunnerJobSpec) (internal.GitHubRunnerJITRegistration, error) {
+	if err := internal.ValidateApprovedDispatchRequest(req); err != nil {
+		return internal.GitHubRunnerJITRegistration{}, err
+	}
 	requestPath := "/v1/actions/orgs/" + url.PathEscape(req.Organization) + "/runners/jitconfig"
 	body := struct {
-		Repository            string   `json:"repository"`
-		Workflow              string   `json:"workflow"`
-		ExpectedRunnerGroupID int64    `json:"expected_runner_group_id,omitempty"`
-		ExpectedRepositoryID  int64    `json:"expected_repository_id,omitempty"`
-		ExpectedHeadSHA       string   `json:"expected_head_sha,omitempty"`
-		Ref                   string   `json:"ref"`
-		RunnerName            string   `json:"runner_name"`
-		RunnerGroup           string   `json:"runner_group"`
-		Labels                []string `json:"labels"`
+		DispatchContract        string   `json:"dispatch_contract,omitempty"`
+		ApprovedDispatchHeadSHA string   `json:"approved_dispatch_head_sha,omitempty"`
+		Repository              string   `json:"repository"`
+		Workflow                string   `json:"workflow"`
+		ExpectedRunnerGroupID   int64    `json:"expected_runner_group_id,omitempty"`
+		ExpectedRepositoryID    int64    `json:"expected_repository_id,omitempty"`
+		ExpectedHeadSHA         string   `json:"expected_head_sha,omitempty"`
+		Ref                     string   `json:"ref"`
+		RunnerName              string   `json:"runner_name"`
+		RunnerGroup             string   `json:"runner_group"`
+		Labels                  []string `json:"labels"`
 	}{
-		Repository:            req.Repository,
+		DispatchContract:        req.DispatchContract,
+		ApprovedDispatchHeadSHA: req.ApprovedDispatchHeadSHA, Repository: req.Repository,
 		Workflow:              req.Workflow,
 		ExpectedHeadSHA:       req.ExpectedHeadSHA,
 		ExpectedRunnerGroupID: req.ExpectedRunnerGroupID,
@@ -522,21 +561,38 @@ func (c *providerSidecarClient) orgRunner(ctx context.Context, organization stri
 }
 
 func (c *providerSidecarClient) dispatchWorkflow(ctx context.Context, repository, workflow, ref string, inputs map[string]string, expectedWorkflowPath, expectedHeadSHA string) (internal.GitHubWorkflowDispatch, error) {
+	return c.dispatchWorkflowWithApproval(ctx, repository, workflow, ref, inputs, expectedWorkflowPath, expectedHeadSHA, "", "")
+}
+
+func (c *providerSidecarClient) dispatchWorkflowWithApproval(ctx context.Context, repository, workflow, ref string, inputs map[string]string, expectedWorkflowPath, expectedHeadSHA, contract, approvedSHA string) (internal.GitHubWorkflowDispatch, error) {
+	if contract != "" || approvedSHA != "" {
+		req := internal.EphemeralRunnerJobRequest{Mode: internal.EphemeralRunnerJobModeDispatchThenWait, Ref: ref, DispatchContract: contract, ApprovedDispatchHeadSHA: approvedSHA}
+		if err := internal.ValidateApprovedDispatchRequest(req); err != nil {
+			return internal.GitHubWorkflowDispatch{}, err
+		}
+		if expectedHeadSHA != approvedSHA {
+			return internal.GitHubWorkflowDispatch{}, errors.New("approved dispatch expected SHA conflicts")
+		}
+	}
 	owner, repo, err := splitRepository(repository)
 	if err != nil {
 		return internal.GitHubWorkflowDispatch{}, err
 	}
 	path := "/v1/actions/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/workflows/" + url.PathEscape(workflow) + "/dispatches"
 	body := struct {
-		Ref                  string            `json:"ref"`
-		Inputs               map[string]string `json:"inputs,omitempty"`
-		ExpectedWorkflowPath string            `json:"expected_workflow_path"`
-		ExpectedHeadSHA      string            `json:"expected_head_sha"`
+		DispatchContract        string            `json:"dispatch_contract,omitempty"`
+		ApprovedDispatchHeadSHA string            `json:"approved_dispatch_head_sha,omitempty"`
+		Ref                     string            `json:"ref"`
+		Inputs                  map[string]string `json:"inputs,omitempty"`
+		ExpectedWorkflowPath    string            `json:"expected_workflow_path"`
+		ExpectedHeadSHA         string            `json:"expected_head_sha"`
 	}{
-		Ref:                  ref,
-		Inputs:               inputs,
-		ExpectedWorkflowPath: expectedWorkflowPath,
-		ExpectedHeadSHA:      expectedHeadSHA,
+		DispatchContract:        contract,
+		ApprovedDispatchHeadSHA: approvedSHA,
+		Ref:                     ref,
+		Inputs:                  inputs,
+		ExpectedWorkflowPath:    expectedWorkflowPath,
+		ExpectedHeadSHA:         expectedHeadSHA,
 	}
 	var out internal.GitHubWorkflowDispatch
 	if err := c.do(ctx, http.MethodPost, path, body, http.StatusOK, &out); err != nil {
@@ -679,6 +735,12 @@ func newRunnerDriver(req internal.EphemeralRunnerJobRequest, sidecar *providerSi
 }
 
 func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.EphemeralRunnerJobMode, spec internal.EphemeralRunnerJobSpec) (result internal.EphemeralRunnerJobResult, returnErr error) {
+	if err := internal.ValidateApprovedDispatchRequest(d.req); err != nil {
+		return result, err
+	}
+	if d.req.DispatchContract != "" && mode != d.req.Mode {
+		return result, errors.New("approved dispatch mode conflicts")
+	}
 	d.capturedProof = nil
 	defer func() { d.capturedProof = nil }()
 	switch mode {
@@ -728,6 +790,10 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 	if err := validateJITPreflight(d.req, spec, registration.Preflight); err != nil {
 		return result, err
 	}
+	expectedDispatchSHA, err := internal.ApprovedDispatchExpectedSHA(d.req, registration.Preflight)
+	if err != nil {
+		return result, err
+	}
 	if err := d.sidecar.acknowledgeOrgJIT(ctx, d.req.Organization, registration.RunnerID, registration.OwnershipToken); err != nil {
 		return result, redactRunnerCredentialError(err, registration.OwnershipToken)
 	}
@@ -756,7 +822,7 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 		if err := d.waitForRunnerOnline(ctx, runner, registration.RunnerID, spec); err != nil {
 			return result, redactRunnerCredentialError(err, registration.EncodedJITConfig)
 		}
-		dispatch, err := d.sidecar.dispatchWorkflow(ctx, d.req.Repository, d.req.Workflow, dispatchRef, dispatchInputs, registration.Preflight.ResolvedWorkflowPath, registration.Preflight.ResolvedRefSHA)
+		dispatch, err := d.sidecar.dispatchWorkflowWithApproval(ctx, d.req.Repository, d.req.Workflow, dispatchRef, dispatchInputs, registration.Preflight.ResolvedWorkflowPath, expectedDispatchSHA, d.req.DispatchContract, d.req.ApprovedDispatchHeadSHA)
 		if err != nil {
 			runner.cancel()
 			exitErr, stopped := runner.waitAfterCancel(githubRunnerShutdownGrace)
@@ -765,7 +831,7 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 		d.req.WorkflowRunID = dispatch.WorkflowRunID
 		result.WorkflowRunID = dispatch.WorkflowRunID
 		d.dispatchWorkflowPath = registration.Preflight.ResolvedWorkflowPath
-		d.dispatchHeadSHA = registration.Preflight.ResolvedRefSHA
+		d.dispatchHeadSHA = expectedDispatchSHA
 		d.workflowVerificationStatus = dispatch.Verification
 		if d.workflowVerificationStatus == "" {
 			d.workflowVerificationStatus = "verified"
@@ -798,6 +864,11 @@ func (d *runnerDriver) RunGitHubJob(ctx context.Context, mode internal.Ephemeral
 }
 
 func validateJITPreflight(req internal.EphemeralRunnerJobRequest, spec internal.EphemeralRunnerJobSpec, preflight *internal.GitHubRunnerProviderPreflight) error {
+	if req.DispatchContract != "" || req.ApprovedDispatchHeadSHA != "" {
+		if _, err := internal.ApprovedDispatchExpectedSHA(req, preflight); err != nil {
+			return err
+		}
+	}
 	if req.ExpectedHeadSHA != "" && (preflight == nil || preflight.RunnerGroupID != req.ExpectedRunnerGroupID || preflight.ResolvedRefSHA != req.ExpectedHeadSHA || preflight.ExistingLabelsTruncated || preflight.ResolvedWorkflowPath != ".github/workflows/"+strings.TrimPrefix(req.Workflow, ".github/workflows/")) {
 		return errors.New("strict JIT preflight revision mismatch")
 	}

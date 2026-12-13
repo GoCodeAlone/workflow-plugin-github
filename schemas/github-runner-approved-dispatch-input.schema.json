@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://providers/workflow-plugin-github/github-runner/operations/approved_dispatch/input/v1",
+  "title": "GitHub approved-head dispatch input",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "const": "dispatch_then_wait"
+    },
+    "environment": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "os": {
+      "const": "linux"
+    },
+    "worker_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "organization": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[^/\\s]+/[^/\\s]+$"
+    },
+    "workflow": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^\\S(?:.*\\S)?$"
+    },
+    "ref": {
+      "const": "refs/heads/main"
+    },
+    "workflow_inputs": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9_-]{1,100}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 65535
+      },
+      "maxProperties": 22
+    },
+    "artifact_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+        "maxLength": 1024,
+        "not": {
+          "pattern": "(^|/)\\.{1,2}(/|$)"
+        }
+      },
+      "uniqueItems": true,
+      "maxItems": 64
+    },
+    "runner_group": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "require_preflight": {
+      "const": true
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 21600
+    },
+    "required_runtime_caps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "uniqueItems": true,
+      "maxItems": 64
+    },
+    "dispatch_contract": {
+      "const": "github.runner_dispatch.approved-head.v1"
+    },
+    "approved_dispatch_head_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    }
+  },
+  "required": [
+    "mode",
+    "environment",
+    "os",
+    "worker_id",
+    "task_id",
+    "organization",
+    "repository",
+    "workflow",
+    "ref",
+    "runner_group",
+    "require_preflight",
+    "dispatch_contract",
+    "approved_dispatch_head_sha"
+  ]
+}
