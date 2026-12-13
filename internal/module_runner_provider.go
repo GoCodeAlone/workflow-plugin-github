@@ -1708,7 +1708,15 @@ func validateEphemeralRunnerJobArgs(args map[string]any) error {
 	if err != nil {
 		return fmt.Errorf("encode ephemeral runner input: %w", err)
 	}
-	if err := githubplugin.ValidateEphemeralRunnerJobInput(data); err != nil {
+	// This method generates a spec only. Execution requires the driver
+	// envelope to select the separate approved-dispatch provider contract.
+	validate := githubplugin.ValidateEphemeralRunnerJobInput
+	_, hasContract := input["dispatch_contract"]
+	_, hasApproval := input["approved_dispatch_head_sha"]
+	if hasContract || hasApproval {
+		validate = githubplugin.ValidateApprovedDispatchRunnerJobInput
+	}
+	if err := validate(data); err != nil {
 		return fmt.Errorf("validate ephemeral runner input schema: %w", err)
 	}
 	return nil

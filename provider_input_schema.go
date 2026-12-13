@@ -11,7 +11,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-const githubRunnerInputSchemaRef = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2"
+const githubRunnerInputSchemaRef = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1"
 const githubRunnerConfigSchemaRef = "schema://providers/workflow-plugin-github/github-runner/v1"
 const githubRunnerOutputSchemaRef = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1"
 

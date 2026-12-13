@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2",
+  "$id": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1",
   "title": "GitHub ephemeral runner job input",
   "type": "object",
   "additionalProperties": false,
@@ -119,13 +119,6 @@
     "expected_repository_id": {
       "type": "integer",
       "minimum": 1
-    },
-    "dispatch_contract": {
-      "const": "github.runner_dispatch.approved-head.v1"
-    },
-    "approved_dispatch_head_sha": {
-      "type": "string",
-      "pattern": "^[a-f0-9]{40}$"
     }
   },
   "required": [
@@ -235,70 +228,6 @@
         "required": [
           "expected_head_sha"
         ]
-      }
-    },
-    {
-      "if": {
-        "anyOf": [
-          {
-            "required": [
-              "dispatch_contract"
-            ]
-          },
-          {
-            "required": [
-              "approved_dispatch_head_sha"
-            ]
-          }
-        ]
-      },
-      "then": {
-        "required": [
-          "dispatch_contract",
-          "approved_dispatch_head_sha"
-        ],
-        "properties": {
-          "mode": {
-            "const": "dispatch_then_wait"
-          },
-          "ref": {
-            "const": "refs/heads/main"
-          }
-        },
-        "not": {
-          "anyOf": [
-            {
-              "required": [
-                "expected_head_sha"
-              ]
-            },
-            {
-              "required": [
-                "expected_run_attempt"
-              ]
-            },
-            {
-              "required": [
-                "expected_runner_group_id"
-              ]
-            },
-            {
-              "required": [
-                "expected_repository_id"
-              ]
-            },
-            {
-              "required": [
-                "workflow_run_id"
-              ]
-            },
-            {
-              "required": [
-                "workflow_job_id"
-              ]
-            }
-          ]
-        }
       }
     }
   ]

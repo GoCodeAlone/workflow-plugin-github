@@ -16,15 +16,19 @@ import (
 )
 
 const (
-	CatalogPath                  = "provider.contracts.json"
-	GitHubRunnerContractID       = "github.runner_provider.v1"
-	GitHubRunnerContractPath     = "contracts/github-runner-provider.json"
-	GitHubRunnerConfigSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/v1"
-	GitHubRunnerConfigSchemaPath = "schemas/github-runner-provider.schema.json"
-	GitHubRunnerInputSchemaRef   = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v2"
-	GitHubRunnerInputSchemaPath  = "schemas/github-runner-ephemeral-job-input.schema.json"
-	GitHubRunnerOutputSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1"
-	GitHubRunnerOutputSchemaPath = "schemas/github-runner-ephemeral-job-output.schema.json"
+	GitHubRunnerApprovedDispatchContractID      = "github.runner_provider.approved_dispatch.v1"
+	GitHubRunnerApprovedDispatchContractPath    = "contracts/github-runner-approved-dispatch.json"
+	GitHubRunnerApprovedDispatchInputSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/operations/approved_dispatch/input/v1"
+	GitHubRunnerApprovedDispatchInputSchemaPath = "schemas/github-runner-approved-dispatch-input.schema.json"
+	CatalogPath                                 = "provider.contracts.json"
+	GitHubRunnerContractID                      = "github.runner_provider.v1"
+	GitHubRunnerContractPath                    = "contracts/github-runner-provider.json"
+	GitHubRunnerConfigSchemaRef                 = "schema://providers/workflow-plugin-github/github-runner/v1"
+	GitHubRunnerConfigSchemaPath                = "schemas/github-runner-provider.schema.json"
+	GitHubRunnerInputSchemaRef                  = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/input/v1"
+	GitHubRunnerInputSchemaPath                 = "schemas/github-runner-ephemeral-job-input.schema.json"
+	GitHubRunnerOutputSchemaRef                 = "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1"
+	GitHubRunnerOutputSchemaPath                = "schemas/github-runner-ephemeral-job-output.schema.json"
 )
 
 type Catalog struct {

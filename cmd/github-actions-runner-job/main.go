@@ -31,6 +31,7 @@ import (
 	compute "github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
 	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
 	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
 )
 
 const (
@@ -212,35 +213,55 @@ func (e dynamicProviderEnvelope) validate() error {
 	if strings.TrimSpace(e.Operation) != providerOperation {
 		return fmt.Errorf("operation must be %q", providerOperation)
 	}
-	if err := validateProviderConfig(e.ProviderConfig); err != nil {
+	config, err := decodeProviderConfig(e.ProviderConfig)
+	if err != nil {
 		return err
 	}
 	if len(e.Input) == 0 || !json.Valid(e.Input) {
 		return fmt.Errorf("input must be valid JSON")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(e.Input, &fields)
+	_, hasContract := fields["dispatch_contract"]
+	_, hasApproval := fields["approved_dispatch_head_sha"]
+	if config.ContractID == providercontract.GitHubRunnerApprovedDispatchContractID || hasContract || hasApproval {
+		if err := internal.ValidateApprovedDispatchInputJSON(e.Input); err != nil {
+			return err
+		}
+		// Bind protected input before sidecar setup or JIT. Ordinary v1 input
+		// retains its existing decoder/validation order immediately afterward.
+		if err := githubplugin.ValidateEphemeralRunnerJobInputForContract(config.ContractID, e.Input); err != nil {
+			return fmt.Errorf("provider contract/input mismatch: %w", err)
+		}
+	}
 	return nil
 }
 
 func validateProviderConfig(raw json.RawMessage) error {
+	_, err := decodeProviderConfig(raw)
+	return err
+}
+
+func decodeProviderConfig(raw json.RawMessage) (compute.ProviderConfig, error) {
 	if len(raw) == 0 || !json.Valid(raw) {
-		return fmt.Errorf("provider_config must be valid JSON")
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config must be valid JSON")
 	}
 	var config compute.ProviderConfig
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
-		return fmt.Errorf("decode provider_config: %w", err)
+	if err := decodeExactlyOneJSON(decoder, &config); err != nil {
+		return compute.ProviderConfig{}, fmt.Errorf("decode provider_config: %w", err)
 	}
 	if config == (compute.ProviderConfig{}) {
-		return fmt.Errorf("provider_config is required")
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config is required")
 	}
 	if err := config.Validate(); err != nil {
-		return fmt.Errorf("validate provider_config: %w", err)
+		return compute.ProviderConfig{}, fmt.Errorf("validate provider_config: %w", err)
 	}
-	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || config.ContractID != "github.runner_provider.v1" {
-		return fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner contract github.runner_provider.v1")
+	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || (config.ContractID != providercontract.GitHubRunnerContractID && config.ContractID != providercontract.GitHubRunnerApprovedDispatchContractID) {
+		return compute.ProviderConfig{}, fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner and an explicitly supported contract")
 	}
-	return nil
+	return config, nil
 }
 
 func decodeEphemeralRunnerRequest(input json.RawMessage) (internal.EphemeralRunnerJobRequest, error) {
@@ -296,7 +317,13 @@ func decodeEphemeralRunnerRequest(input json.RawMessage) (internal.EphemeralRunn
 	} else {
 		req.Timeout = defaultRunnerJobTimeout
 	}
-	if err := githubplugin.ValidateEphemeralRunnerJobInput(input); err != nil {
+	// Spec-only input has no provider envelope and never starts a runner. Runtime
+	// input has already been bound to its explicit contract by envelope.validate.
+	contractID := providercontract.GitHubRunnerContractID
+	if req.DispatchContract != "" {
+		contractID = providercontract.GitHubRunnerApprovedDispatchContractID
+	}
+	if err := githubplugin.ValidateEphemeralRunnerJobInputForContract(contractID, input); err != nil {
 		return internal.EphemeralRunnerJobRequest{}, fmt.Errorf("validate ephemeral runner input schema: %w", err)
 	}
 	return req, nil
