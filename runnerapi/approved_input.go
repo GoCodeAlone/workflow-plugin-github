@@ -15,13 +15,17 @@ import (
 
 var ErrApprovedInput = errors.New("approved workflow input refused")
 
+// ApprovedWorkflowSpec retains constraints the worker must enforce locally.
 type ApprovedWorkflowSpec struct {
-	WorkerID     string
-	TaskID       string
-	Organization string
-	RunnerName   string
-	RunnerGroup  string
-	Labels       []string
+	WorkerID            string
+	TaskID              string
+	Organization        string
+	RunnerName          string
+	RunnerGroup         string
+	Labels              []string
+	ArtifactPaths       []string
+	TimeoutSeconds      int
+	RequiredRuntimeCaps []string
 }
 
 type approvedInput struct {
@@ -107,8 +111,8 @@ func CompileApprovedWorkflowInput(
 		!approvedEnvironment.MatchString(input.Environment) ||
 		!approvedOrganization.MatchString(input.Organization) ||
 		!approvedRepository.MatchString(input.Repository) ||
-		len(input.WorkerID) == 0 || len(input.WorkerID) > 256 ||
-		len(input.TaskID) == 0 || len(input.TaskID) > 256 ||
+		!approvedStringLength(input.WorkerID, 1, 256) ||
+		!approvedStringLength(input.TaskID, 1, 256) ||
 		!approvedStringLength(input.Workflow, 1, 256) ||
 		strings.TrimSpace(input.Workflow) != input.Workflow ||
 		!approvedStringLength(input.RunnerGroup, 1, 100) ||
@@ -161,9 +165,12 @@ func CompileApprovedWorkflowInput(
 	name := "wfc-" + environment + "-ghp-linux-" + worker + "-" + task
 	spec := ApprovedWorkflowSpec{
 		WorkerID: input.WorkerID, TaskID: input.TaskID,
-		Organization: input.Organization,
-		RunnerName:   name,
-		RunnerGroup:  strings.TrimSpace(input.RunnerGroup),
+		Organization:        input.Organization,
+		RunnerName:          name,
+		RunnerGroup:         strings.TrimSpace(input.RunnerGroup),
+		ArtifactPaths:       append([]string(nil), input.ArtifactPaths...),
+		TimeoutSeconds:      input.TimeoutSeconds,
+		RequiredRuntimeCaps: append([]string(nil), input.RequiredRuntimeCaps...),
 		Labels: []string{
 			"self-hosted", "linux", name,
 			"wfc-ghp-" + environment, "wfc-ghp-ephemeral",

@@ -68,7 +68,7 @@ func NewApprovedWorkflowDispatcher(
 		client: &httpGitHubRunnerClient{
 			baseURL: defaultGitHubAPIBaseURL,
 			httpClient: &http.Client{
-				Transport: transport,
+				Transport: approvedDispatchEvidenceTransport{base: transport},
 				Timeout:   30 * time.Second,
 				CheckRedirect: func(*http.Request, []*http.Request) error {
 					return http.ErrUseLastResponse

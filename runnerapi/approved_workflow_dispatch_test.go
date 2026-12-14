@@ -21,7 +21,7 @@ func TestApprovedWorkflowDispatcher(t *testing.T) {
 	for _, mode := range []string{
 		"success", "binding", "organization", "expired",
 		"ref_drift", "path_drift", "lost_reply", "cancel_after_post",
-		"redirect", "run_drift",
+		"redirect", "run_drift", "oversize_preflight", "trailing_post",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			sha := strings.Repeat("a", 40)
@@ -134,6 +134,12 @@ func TestApprovedWorkflowDispatcher(t *testing.T) {
 					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 				}
 				data, err := json.Marshal(value)
+				if mode == "oversize_preflight" && r.Method == http.MethodGet && gets == 1 {
+					data = append(data, []byte(strings.Repeat(" ", maxApprovedDispatchResponseBytes))...)
+				}
+				if mode == "trailing_post" && r.Method == http.MethodPost {
+					data = append(data, []byte("{}")...)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -170,7 +176,7 @@ func TestApprovedWorkflowDispatcher(t *testing.T) {
 				if gets != 0 || !errors.Is(err, ErrApprovedDispatchRefused) {
 					t.Fatal("invalid credential reached GitHub")
 				}
-			case "ref_drift", "path_drift":
+			case "ref_drift", "path_drift", "oversize_preflight":
 				wantPosts = 0
 			}
 			if posts != wantPosts {

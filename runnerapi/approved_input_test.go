@@ -47,6 +47,11 @@ func TestCompileApprovedWorkflowInput(t *testing.T) {
 	if target.Inputs["runner_labels_json"] != string(labels) {
 		t.Fatal("unapproved labels escaped")
 	}
+	if len(spec.ArtifactPaths) != 1 || spec.ArtifactPaths[0] != "outputs/result.json" ||
+		spec.TimeoutSeconds != 180 || len(spec.RequiredRuntimeCaps) != 1 ||
+		spec.RequiredRuntimeCaps[0] != "github-actions-runner" {
+		t.Fatal("worker constraints dropped from the compiled spec")
+	}
 	if _, exists := target.Inputs["artifact_paths"]; exists {
 		t.Fatal("runtime fields forwarded as workflow inputs")
 	}
@@ -89,5 +94,15 @@ func TestCompileApprovedWorkflowInputRefusals(t *testing.T) {
 		[]byte(approvedInputFixture+`{}`), ".github/workflows/pilot.yml",
 	); err == nil {
 		t.Fatal("trailing document accepted")
+	}
+}
+
+func TestCompileApprovedWorkflowInputIDCharacterLimit(t *testing.T) {
+	for _, n := range []int{255, 256} {
+		raw := strings.Replace(approvedInputFixture, "worker1", "w"+strings.Repeat("é", n), 1)
+		_, _, err := CompileApprovedWorkflowInput([]byte(raw), ".github/workflows/pilot.yml")
+		if (err == nil) != (n == 255) {
+			t.Fatalf("unexpected result for %d characters", 1+n)
+		}
 	}
 }
