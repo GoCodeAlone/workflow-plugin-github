@@ -15,6 +15,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Test independent runnerapi module
+        timeout-minutes: 7
+        run: bash .github/scripts/test-runnerapi.sh
+
       - name: Configure git for private modules
         run: git config --global url."https://${{ secrets.RELEASES_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - run: go build ./...

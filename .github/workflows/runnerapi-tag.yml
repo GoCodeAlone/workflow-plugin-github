@@ -1,0 +1,43 @@
+name: runnerapi tag validation
+
+on:
+  push:
+    tags:
+      - 'runnerapi/v*'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: runnerapi/go.mod
+          cache: false
+
+      - name: Verify module tag and main ancestry
+        env:
+          MODULE_TAG: ${{ github.ref_name }}
+          TAG_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          assert re.fullmatch(
+              r"runnerapi/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?",
+              os.environ["MODULE_TAG"],
+          )
+          PY
+          test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
+          git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main
+
+      - name: Test independent module
+        run: bash .github/scripts/test-runnerapi.sh
