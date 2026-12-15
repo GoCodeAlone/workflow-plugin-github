@@ -67,6 +67,12 @@ var providerCredentialPatterns = []*regexp.Regexp{
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == managedCaptureFlag {
+		if runManagedCaptureWorker(os.Stdin) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "github-actions-runner-job failed: %v\n", err)
 		os.Exit(1)
@@ -84,16 +90,58 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func runWithIOContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return runWithIOContextAndManaged(ctx, args, stdin, stdout, stderr, nil)
+}
+func runWithIOContextAndManaged(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, config *managedListenerConfig) error {
 	fs := flag.NewFlagSet("github-actions-runner-job", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	specOnly := fs.Bool("spec", false, "emit the deterministic runner spec without starting a runner")
+	managedOnly := fs.Bool("agent-confirmed-v1", false, "require the agent-confirmed v1 stdin contract (no legacy fallback)")
+	managedPackage := fs.Bool("managed-package-v1", false, "require reviewed managed package launch configuration")
+	packageRunnerDir := fs.String("package-runner-directory", "", "package-owned runner directory")
+	packageRunnerSHA := fs.String("package-runner-sha256", "", "package-owned runner executable digest")
+	packageComponent := fs.String("package-component-ref", "", "verified provider component identity")
+	packageDigest := fs.String("package-component-digest", "", "verified signed descriptor digest")
+	packageOutput := fs.String("package-output-contract", "", "managed local output contract")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	// These argv values are supplied by the signed package launch descriptor.
+	// They carry no credential and are never read from task JSON or environment.
+	if *managedPackage {
+		if config != nil || *specOnly || *managedOnly || fs.NArg() != 0 || *packageOutput != managedLocalOutputContract {
+			return errAgentConfirmedRecord
+		}
+		config = &managedListenerConfig{RunnerDir: *packageRunnerDir, ExecutableSHA256: *packageRunnerSHA, ComponentRef: *packageComponent, ComponentDigest: *packageDigest, LocalOutputContract: *packageOutput, MaxDuration: defaultRunnerJobTimeout, ShutdownGrace: githubRunnerShutdownGrace}
+		*managedOnly = true
+	} else if *packageRunnerDir != "" || *packageRunnerSHA != "" || *packageComponent != "" || *packageDigest != "" || *packageOutput != "" {
+		return errAgentConfirmedRecord
+	}
+	if *managedOnly {
+		if *specOnly {
+			return errAgentConfirmedRecord
+		}
+		var continuation agentConfirmedContinuation
+		if config != nil {
+			var err error
+			if config.LocalOutputContract == "" {
+				continuation, err = newManagedListener(*config)
+			} else {
+				continuation, err = newManagedLocalOutput(*config, stdout)
+			}
+			if err != nil {
+				return errManagedListener
+			}
+		}
+		return runParsedContextWithManaged(ctx, false, stdin, stdout, true, time.Now, continuation)
 	}
 	return runParsedContext(ctx, *specOnly, stdin, stdout)
 }
 
 func runParsedContext(ctx context.Context, specOnly bool, stdin io.Reader, stdout io.Writer) error {
+	return runParsedContextWithManaged(ctx, specOnly, stdin, stdout, false, time.Now, nil)
+}
+func runParsedContextWithManaged(ctx context.Context, specOnly bool, stdin io.Reader, stdout io.Writer, managedOnly bool, now func() time.Time, managed agentConfirmedContinuation) error {
 	if specOnly {
 		var input json.RawMessage
 		decoder := json.NewDecoder(stdin)
@@ -116,10 +164,24 @@ func runParsedContext(ctx context.Context, specOnly bool, stdin io.Reader, stdou
 	}
 
 	var envelope dynamicProviderEnvelope
-	decoder := json.NewDecoder(stdin)
+	source := stdin
+	if managedOnly {
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxAgentConfirmedRecord+1))
+		if err != nil || len(raw) > maxAgentConfirmedRecord {
+			return errAgentConfirmedRecord
+		}
+		source = bytes.NewReader(raw)
+	}
+	decoder := json.NewDecoder(source)
 	decoder.DisallowUnknownFields()
 	if err := decodeExactlyOneJSON(decoder, &envelope); err != nil {
 		return fmt.Errorf("decode dynamic provider envelope: %w", err)
+	}
+	if managedOnly && envelope.ServerManagedHandoff == nil {
+		return errAgentConfirmedRecord
+	}
+	if envelope.ServerManagedHandoff != nil {
+		return continueAgentConfirmed(ctx, envelope, now, managed)
 	}
 	if err := envelope.validate(); err != nil {
 		return err
@@ -188,12 +250,13 @@ func decodeExactlyOneJSON(decoder *json.Decoder, destination any) error {
 }
 
 type dynamicProviderEnvelope struct {
-	ProtocolVersion string          `json:"protocol_version"`
-	TaskID          string          `json:"task_id"`
-	LeaseID         string          `json:"lease_id"`
-	ProviderConfig  json.RawMessage `json:"provider_config"`
-	Operation       string          `json:"operation"`
-	Input           json.RawMessage `json:"input"`
+	ServerManagedHandoff json.RawMessage `json:"server_managed_handoff,omitempty"`
+	ProtocolVersion      string          `json:"protocol_version"`
+	TaskID               string          `json:"task_id"`
+	LeaseID              string          `json:"lease_id"`
+	ProviderConfig       json.RawMessage `json:"provider_config"`
+	Operation            string          `json:"operation"`
+	Input                json.RawMessage `json:"input"`
 }
 
 type dynamicProviderOutput struct {
@@ -1586,12 +1649,16 @@ func validateRunnerShutdown(err error, stopped bool) error {
 }
 
 func startCommand(ctx context.Context, path, dir string, args ...string) (*runningCommand, error) {
+	return startCommandWithInput(ctx, path, dir, nil, args...)
+}
+func startCommandWithInput(ctx context.Context, path, dir string, input io.Reader, args ...string) (*runningCommand, error) {
 	environment, err := runnerChildEnvironment(dir)
 	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(runCtx, path, args...)
+	cmd.Stdin = input
 	configureRunnerProcessGroup(cmd)
 	cmd.Dir = dir
 	cmd.Env = environment
