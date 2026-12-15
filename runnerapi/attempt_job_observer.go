@@ -57,12 +57,16 @@ func NewAttemptJobObserver(
 	resolve InstallationCredentialResolver,
 	transport http.RoundTripper,
 ) (*AttemptJobObserver, error) {
+	return newAttemptJobObserver(binding, target, resolve, transport, false)
+}
+
+func newAttemptJobObserver(binding InstallationBinding, target AttemptJobTarget, resolve InstallationCredentialResolver, transport http.RoundTripper, discover bool) (*AttemptJobObserver, error) {
 	owner, repo, _, err := parseRepository(target.Repository)
 	if err != nil || target.Repository != owner+"/"+repo ||
 		!approvedOrganization.MatchString(owner) ||
 		!binding.valid() || resolve == nil || transport == nil ||
 		target.RepositoryID <= 0 || target.WorkflowID <= 0 ||
-		target.RunID <= 0 || target.Attempt <= 0 || target.JobID <= 0 ||
+		target.RunID <= 0 || target.Attempt <= 0 || (!discover && target.JobID <= 0) || (discover && (target.JobID != 0 || target.Attempt != 1)) ||
 		target.RunnerID <= 0 || target.RunnerGroupID <= 0 ||
 		validateApprovedDispatchIdentity(
 			ApprovedDispatchContractV1, target.ApprovedSHA, target.Ref,
@@ -119,31 +123,8 @@ func (o *AttemptJobObserver) Observe(ctx context.Context) (AttemptJobObservation
 	if err != nil {
 		return refuse()
 	}
-	fields, err := runnerObservationObject(body,
-		"id", "repository", "head_repository", "workflow_id", "event",
-		"run_attempt", "path", "head_branch", "head_sha",
-		"status", "conclusion",
-	)
+	run, err := o.decodeAttemptRun(body)
 	if err != nil {
-		return refuse()
-	}
-	for _, key := range []string{"repository", "head_repository"} {
-		if _, err := runnerObservationObject(fields[key], "id"); err != nil {
-			return refuse()
-		}
-	}
-	var run GitHubWorkflowRun
-	if json.Unmarshal(body, &run) != nil ||
-		run.ID != o.target.RunID ||
-		run.Repository.ID != o.target.RepositoryID ||
-		run.HeadRepository.ID != o.target.RepositoryID ||
-		run.WorkflowID != o.target.WorkflowID ||
-		run.RunAttempt != o.target.Attempt ||
-		run.Event != "workflow_dispatch" ||
-		run.HeadSHA != o.target.ApprovedSHA ||
-		run.HeadBranch != strings.TrimPrefix(o.target.Ref, "refs/heads/") ||
-		!attemptJobWorkflowPath(run.Path, o.target) ||
-		!attemptJobState(run.Status, run.Conclusion) {
 		return refuse()
 	}
 
@@ -151,7 +132,7 @@ func (o *AttemptJobObserver) Observe(ctx context.Context) (AttemptJobObservation
 	if err != nil {
 		return refuse()
 	}
-	fields, err = runnerObservationObject(body, "total_count", "jobs")
+	fields, err := runnerObservationObject(body, "total_count", "jobs")
 	if err != nil {
 		return refuse()
 	}
@@ -286,4 +267,36 @@ func (o *AttemptJobObserver) read(
 		return nil, ErrRunnerObservationRefused
 	}
 	return body, nil
+}
+
+func (o *AttemptJobObserver) decodeAttemptRun(body []byte) (GitHubWorkflowRun, error) {
+	fields, err := runnerObservationObject(body,
+		"id", "repository", "head_repository", "workflow_id", "event",
+		"run_attempt", "path", "head_branch", "head_sha",
+		"status", "conclusion",
+	)
+	if err != nil {
+		return GitHubWorkflowRun{}, ErrRunnerObservationRefused
+	}
+	for _, key := range []string{"repository", "head_repository"} {
+		if _, err := runnerObservationObject(fields[key], "id"); err != nil {
+			return GitHubWorkflowRun{}, ErrRunnerObservationRefused
+		}
+	}
+	var run GitHubWorkflowRun
+	if json.Unmarshal(body, &run) != nil ||
+		run.ID != o.target.RunID ||
+		run.Repository.ID != o.target.RepositoryID ||
+		run.HeadRepository.ID != o.target.RepositoryID ||
+		run.WorkflowID != o.target.WorkflowID ||
+		run.RunAttempt != o.target.Attempt ||
+		run.Event != "workflow_dispatch" ||
+		run.HeadSHA != o.target.ApprovedSHA ||
+		run.HeadBranch != strings.TrimPrefix(o.target.Ref, "refs/heads/") ||
+		!attemptJobWorkflowPath(run.Path, o.target) ||
+		!attemptJobState(run.Status, run.Conclusion) {
+		return GitHubWorkflowRun{}, ErrRunnerObservationRefused
+	}
+
+	return run, nil
 }
