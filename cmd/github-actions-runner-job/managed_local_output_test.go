@@ -20,7 +20,7 @@ func TestManagedLocalOutputActualEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"collected", "local_only", "exit_error", "missing_output", "unsupported", "disabled"} {
+	for _, mode := range []string{"capture_deadline", "collected", "local_only", "exit_error", "missing_output", "unsupported", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			var env map[string]any
 			if json.Unmarshal(raw, &env) != nil {
@@ -81,10 +81,30 @@ func TestManagedLocalOutputActualEntry(t *testing.T) {
 			if mode == "disabled" {
 				cfg.LocalOutputContract = ""
 			}
+			if mode == "capture_deadline" {
+				cfg.MaxDuration = 500 * time.Millisecond
+				if err = os.WriteFile(filepath.Join(dir, "test-block-capture"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			outDir := t.TempDir()
 			t.Chdir(outDir)
 			var stdout, stderr bytes.Buffer
 			err = runWithIOContextAndManaged(t.Context(), []string{"--agent-confirmed-v1"}, bytes.NewReader(rawEntry), &stdout, &stderr, &cfg)
+			if mode == "capture_deadline" {
+				if _, e := os.Stat(filepath.Join(dir, "test-capture-entered")); e != nil {
+					t.Fatal("collector never entered blocking operation")
+				}
+				for _, name := range []string{proofArtifactName, workloadArtifactArchiveName} {
+					if _, e := os.Stat(name); !os.IsNotExist(e) {
+						t.Fatal("canceled collector published artifact")
+					}
+				}
+				matches, _ := filepath.Glob(".managed-capture-*")
+				if len(matches) != 0 {
+					t.Fatal("collector stage retained")
+				}
+			}
 			if mode != "collected" && mode != "local_only" {
 				if err == nil || stdout.Len() != 0 {
 					t.Fatal("incomplete collection accepted")

@@ -2,11 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"io"
-
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
 )
 
 const managedLocalOutputContract = "github.runner-local-output.v1"
@@ -24,31 +20,7 @@ func newManagedLocalOutput(c managedListenerConfig, stdout io.Writer) (agentConf
 	if c.Report == nil {
 		c.Report = func(ctx context.Context, _ managedListenerStatus) error { return ctx.Err() }
 	}
-	return newManagedListenerWithCapture(c, func(launch agentConfirmedLaunch) error {
-		if len(launch.request.ArtifactPaths) == 0 {
-			return errManagedListener
-		}
-		driver := runnerDriver{req: launch.request, runnerDir: c.RunnerDir}
-		artifacts, err := driver.copyWorkloadOutputs(launch.request.ArtifactPaths)
-		if err != nil {
-			return errManagedListener
-		}
-		result := internal.EphemeralRunnerJobResult{
-			RunnerID: launch.runnerID, RunnerName: launch.spec.RunnerName,
-			Labels: append([]string(nil), launch.spec.Labels...), WorkerID: launch.request.WorkerID, TaskID: launch.request.TaskID,
-			WorkloadArtifacts: artifacts, CleanupStatus: "server_owned",
-			WorkflowVerificationStatus: "server_verification_required",
-		}
-		if writeProofArtifact(result) != nil {
-			return errManagedListener
-		}
-		output := dynamicProviderOutput{Artifacts: append([]string{proofArtifactName}, artifacts...)}
-		if githubplugin.ValidateEphemeralRunnerJobOutput(output) != nil {
-			return errManagedListener
-		}
-		if json.NewEncoder(stdout).Encode(output) != nil {
-			return errManagedListener
-		}
-		return nil
+	return newManagedListenerWithCapture(c, func(ctx context.Context, launch agentConfirmedLaunch) error {
+		return captureManagedOutputs(ctx, c, launch, stdout)
 	})
 }

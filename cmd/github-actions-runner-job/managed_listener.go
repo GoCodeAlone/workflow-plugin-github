@@ -74,7 +74,7 @@ func validateManagedListenerRuntime(c managedListenerConfig) error {
 func newManagedListener(c managedListenerConfig) (agentConfirmedContinuation, error) {
 	return newManagedListenerWithCapture(c, nil)
 }
-func newManagedListenerWithCapture(c managedListenerConfig, capture func(agentConfirmedLaunch) error) (agentConfirmedContinuation, error) {
+func newManagedListenerWithCapture(c managedListenerConfig, capture func(context.Context, agentConfirmedLaunch) error) (agentConfirmedContinuation, error) {
 	if validateManagedListenerRuntime(c) != nil {
 		return nil, errManagedListener
 	}
@@ -138,7 +138,7 @@ func newManagedListenerWithCapture(c managedListenerConfig, capture func(agentCo
 		// Record the observation after cancellation without granting fresh authority.
 		reportErr := report(phase, context.WithoutCancel(ctx))
 		if capture != nil && phase == "process_exited" && reaped && localExit == nil && reportErr == nil && work.Err() == nil && time.Now().Before(launch.expires) {
-			return capture(launch)
+			return capture(work, launch)
 		}
 		// No stdout/artifacts/proof is synthesized, even for exit zero. The server
 		// alone owns GitHub job correlation, completion, dispatch and runner cleanup.

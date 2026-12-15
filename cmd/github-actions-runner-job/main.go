@@ -67,6 +67,12 @@ var providerCredentialPatterns = []*regexp.Regexp{
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == managedCaptureFlag {
+		if runManagedCaptureWorker(os.Stdin) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "github-actions-runner-job failed: %v\n", err)
 		os.Exit(1)
@@ -1643,12 +1649,16 @@ func validateRunnerShutdown(err error, stopped bool) error {
 }
 
 func startCommand(ctx context.Context, path, dir string, args ...string) (*runningCommand, error) {
+	return startCommandWithInput(ctx, path, dir, nil, args...)
+}
+func startCommandWithInput(ctx context.Context, path, dir string, input io.Reader, args ...string) (*runningCommand, error) {
 	environment, err := runnerChildEnvironment(dir)
 	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(runCtx, path, args...)
+	cmd.Stdin = input
 	configureRunnerProcessGroup(cmd)
 	cmd.Dir = dir
 	cmd.Env = environment
