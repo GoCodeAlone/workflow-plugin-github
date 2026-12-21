@@ -98,20 +98,36 @@ func exactRunnerObservationLabels(want, got []string) bool {
 		if label == "" || label != strings.TrimSpace(label) {
 			return false
 		}
-		if _, exists := expected[label]; exists {
+		key := runnerObservationLabelKey(label)
+		if _, exists := expected[key]; exists {
 			return false
 		}
-		expected[label] = struct{}{}
+		expected[key] = struct{}{}
 	}
 	seen := make(map[string]struct{}, len(got))
 	for _, label := range got {
-		if _, exists := expected[label]; !exists {
+		key := runnerObservationLabelKey(label)
+		if _, exists := expected[key]; !exists {
 			return false
 		}
-		if _, exists := seen[label]; exists {
+		if _, exists := seen[key]; exists {
 			return false
 		}
-		seen[label] = struct{}{}
+		seen[key] = struct{}{}
 	}
 	return true
+}
+
+// GitHub runner and scheduling labels are case-insensitive, including the
+// platform-supplied "Linux" spelling. Approved labels use ASCII; fold only
+// ASCII case so a non-ASCII lookalike cannot alias an approved ASCII label.
+// Preserve every other byte and reject duplicate keys on both sides.
+func runnerObservationLabelKey(label string) string {
+	b := []byte(label)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

@@ -12,7 +12,7 @@ import (
 )
 
 func TestInitialJobDiscoveryBoundEvidence(t *testing.T) {
-	for _, mode := range []string{"assigned", "pending_empty", "pending_queued", "terminal_empty", "terminal_queued", "rerun_first", "rerun_final", "multiple", "wrong_runner", "wrong_group", "paging", "oversize", "cancel"} {
+	for _, mode := range []string{"assigned", "label_case", "label_case_collision", "pending_empty", "pending_queued", "terminal_empty", "terminal_queued", "rerun_first", "rerun_final", "multiple", "wrong_runner", "wrong_group", "paging", "oversize", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			b := InstallationBinding{AppID: 1, AccountID: 2, InstallationID: 3, Generation: 1, CredentialRef: "synthetic"}
 			sha := strings.Repeat("a", 40)
@@ -54,6 +54,12 @@ func TestInitialJobDiscoveryBoundEvidence(t *testing.T) {
 					if strings.HasSuffix(mode, "_queued") {
 						job["runner_id"], job["runner_group_id"], job["status"] = nil, nil, "queued"
 					}
+					if mode == "label_case" {
+						job["labels"] = []string{"SELF-HOSTED", "Pilot-Only"}
+					}
+					if mode == "label_case_collision" {
+						job["labels"] = []string{"self-hosted", "SELF-HOSTED"}
+					}
 					if mode == "wrong_runner" {
 						job["runner_id"] = 51
 					}
@@ -92,7 +98,7 @@ func TestInitialJobDiscoveryBoundEvidence(t *testing.T) {
 			}
 			got, err := d.Discover(ctx)
 			switch mode {
-			case "assigned":
+			case "assigned", "label_case":
 				if err != nil || got.JobID != 40 || got.Attempt != 1 || calls != 4 {
 					t.Fatalf("no exact selection, calls=%d", calls)
 				}

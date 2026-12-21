@@ -14,7 +14,7 @@ import (
 func TestRunnerObserverBoundHTTP(t *testing.T) {
 	for _, mode := range []string{
 		"success", "binding", "organization", "expired",
-		"id", "name", "labels", "duplicate_labels",
+		"id", "name", "name_case", "labels", "duplicate_labels", "label_case", "duplicate_label_case", "extra_label", "missing_label", "unicode_alias",
 		"status", "redirect", "cancel_after_get",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -65,10 +65,25 @@ func TestRunnerObserverBoundHTTP(t *testing.T) {
 					id++
 				case "name":
 					name = "different"
+				case "name_case":
+					name = strings.ToUpper(name)
 				case "labels":
 					labels[0] = "unexpected"
 				case "duplicate_labels":
 					labels[1] = labels[0]
+				case "label_case":
+					labels[1] = "Linux"
+					labels[4] = strings.ToUpper(labels[4])
+				case "duplicate_label_case":
+					labels[1] = strings.ToUpper(labels[0])
+				case "extra_label":
+					labels = append(labels, "other")
+				case "missing_label":
+					labels = labels[:len(labels)-1]
+				case "unicode_alias":
+					// Do not allow a non-ASCII case-fold confusable for an approved ASCII label.
+					labels[0] = "ſelf-hosted"
+
 				case "status":
 					status = "unknown"
 				case "cancel_after_get":
@@ -110,7 +125,7 @@ func TestRunnerObserverBoundHTTP(t *testing.T) {
 				t.Fatal("caller changed observer binding")
 			}
 			got, err := observer.Observe(ctx)
-			if mode == "success" {
+			if mode == "success" || mode == "label_case" {
 				if err != nil || calls != 1 || got.ID != 42 || got.Busy {
 					t.Fatal("bound observation failed")
 				}
@@ -132,5 +147,28 @@ func TestRunnerObserverZeroValueRefuses(t *testing.T) {
 	var observer RunnerObserver
 	if _, err := observer.Observe(context.Background()); err != ErrRunnerObservationRefused {
 		t.Fatal("zero-value observer admitted")
+	}
+}
+
+func TestRunnerObserverLabelsRejectCanonicalCollisions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		want, got []string
+		ok        bool
+	}{
+		{"case_and_order", []string{"self-hosted", "linux", "wfc"}, []string{"WFC", "Linux", "SELF-HOSTED"}, true},
+		{"duplicate_expected", []string{"linux", "Linux"}, []string{"linux", "Linux"}, false},
+		{"duplicate_observed", []string{"linux", "wfc"}, []string{"linux", "Linux"}, false},
+		{"extra", []string{"linux"}, []string{"Linux", "extra"}, false},
+		{"missing", []string{"linux", "wfc"}, []string{"Linux"}, false},
+		{"space", []string{"linux"}, []string{" Linux"}, false},
+		{"unicode_alias", []string{"self-hosted"}, []string{"ſelf-hosted"}, false},
+		{"unicode_exact", []string{"é"}, []string{"é"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := exactRunnerObservationLabels(tc.want, tc.got); got != tc.ok {
+				t.Fatalf("label match=%v want=%v", got, tc.ok)
+			}
+		})
 	}
 }

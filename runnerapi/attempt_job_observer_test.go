@@ -23,7 +23,7 @@ func TestAttemptJobObserver(t *testing.T) {
 		"missing_job_pending", "missing_job_terminal",
 		"binding", "organization", "expired",
 		"repository", "head_repository", "workflow", "path", "ref",
-		"sha", "attempt", "event", "job", "runner", "group", "labels",
+		"sha", "attempt", "event", "job", "runner", "group", "labels", "label_case", "label_case_collision",
 		"duplicate_job", "wrong_count", "pagination", "oversize",
 		"trailing", "redirect", "cancel",
 	} {
@@ -108,6 +108,10 @@ func TestAttemptJobObserver(t *testing.T) {
 				job["runner_group_id"] = 61
 			case "labels":
 				job["labels"] = []string{"self-hosted"}
+			case "label_case":
+				job["labels"] = []string{"SELF-HOSTED", "Pilot-Only"}
+			case "label_case_collision":
+				job["labels"] = []string{"self-hosted", "SELF-HOSTED"}
 			}
 
 			calls := 0
@@ -169,7 +173,7 @@ func TestAttemptJobObserver(t *testing.T) {
 			target.Labels[0] = "caller-mutated"
 			got, err := observer.Observe(ctx)
 			switch mode {
-			case "success":
+			case "success", "label_case":
 				if err != nil || !got.Assigned || !got.Terminal || !got.VerifiedSuccess || calls != 2 {
 					t.Fatal("exact success not observed")
 				}
