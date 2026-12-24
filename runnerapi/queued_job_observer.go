@@ -52,23 +52,28 @@ type QueuedJobObserver struct {
 // NewApprovedInstallationResolver and Actions read capability; use dedicated
 // read-only grants where possible. The supplied transport is not user input.
 func NewQueuedJobObserver(binding InstallationBinding, target QueuedJobTarget, resolve InstallationCredentialResolver, transport http.RoundTripper) (*QueuedJobObserver, error) {
+	if !binding.valid() || resolve == nil || transport == nil || !validQueuedJobTarget(target) {
+		return nil, ErrRunnerObservationRefused
+	}
+	owner, repo, _, _ := parseRepository(target.Repository)
+	target.Labels = slices.Clone(target.Labels)
+	return &QueuedJobObserver{
+		binding: binding, target: target, owner: owner, repo: repo, resolve: resolve,
+		client: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
+}
+
+// Shared exact identity validation for the observer and managed attach compiler.
+func validQueuedJobTarget(target QueuedJobTarget) bool {
 	owner, repo, _, err := parseRepository(target.Repository)
-	if err != nil || target.Repository != owner+"/"+repo || !approvedOrganization.MatchString(owner) ||
-		!binding.valid() || resolve == nil || transport == nil ||
+	return !(err != nil || target.Repository != owner+"/"+repo || !approvedOrganization.MatchString(owner) ||
 		target.RepositoryID <= 0 || target.WorkflowID <= 0 || target.RunID <= 0 || target.Attempt <= 0 || target.JobID <= 0 ||
 		(target.Event != "push" && target.Event != "workflow_dispatch") ||
 		!validQueuedBranchRef(target.Ref) || !isFullGitSHA(target.HeadSHA) || target.HeadSHA != strings.ToLower(target.HeadSHA) ||
 		!strings.HasPrefix(target.WorkflowPath, ".github/workflows/") || path.Clean(target.WorkflowPath) != target.WorkflowPath ||
 		strings.ContainsAny(target.WorkflowPath, "\\\x00\r\n\t?#@") ||
 		(!strings.HasSuffix(target.WorkflowPath, ".yml") && !strings.HasSuffix(target.WorkflowPath, ".yaml")) ||
-		!exactRunnerObservationLabels(target.Labels, target.Labels) {
-		return nil, ErrRunnerObservationRefused
-	}
-	target.Labels = slices.Clone(target.Labels)
-	return &QueuedJobObserver{
-		binding: binding, target: target, owner: owner, repo: repo, resolve: resolve,
-		client: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-	}, nil
+		!exactRunnerObservationLabels(target.Labels, target.Labels))
 }
 
 // Keep this ordinary branch validation separate from the approved-head pilot's
