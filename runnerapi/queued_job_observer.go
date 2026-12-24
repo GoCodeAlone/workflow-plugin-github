@@ -65,15 +65,21 @@ func NewQueuedJobObserver(binding InstallationBinding, target QueuedJobTarget, r
 
 // Shared exact identity validation for the observer and managed attach compiler.
 func validQueuedJobTarget(target QueuedJobTarget) bool {
-	owner, repo, _, err := parseRepository(target.Repository)
-	return !(err != nil || target.Repository != owner+"/"+repo || !approvedOrganization.MatchString(owner) ||
-		target.RepositoryID <= 0 || target.WorkflowID <= 0 || target.RunID <= 0 || target.Attempt <= 0 || target.JobID <= 0 ||
-		(target.Event != "push" && target.Event != "workflow_dispatch") ||
-		!validQueuedBranchRef(target.Ref) || !isFullGitSHA(target.HeadSHA) || target.HeadSHA != strings.ToLower(target.HeadSHA) ||
-		!strings.HasPrefix(target.WorkflowPath, ".github/workflows/") || path.Clean(target.WorkflowPath) != target.WorkflowPath ||
-		strings.ContainsAny(target.WorkflowPath, "\\\x00\r\n\t?#@") ||
-		(!strings.HasSuffix(target.WorkflowPath, ".yml") && !strings.HasSuffix(target.WorkflowPath, ".yaml")) ||
-		!exactRunnerObservationLabels(target.Labels, target.Labels))
+	return validQueuedJobScope(target.Repository, target.RepositoryID, target.WorkflowID, target.WorkflowPath, target.Ref, target.Labels) &&
+		target.RunID > 0 && target.Attempt > 0 && target.JobID > 0 &&
+		(target.Event == "push" || target.Event == "workflow_dispatch") &&
+		isFullGitSHA(target.HeadSHA) && target.HeadSHA == strings.ToLower(target.HeadSHA)
+}
+
+// Both discovery and exact observation validate the same reviewed scope.
+func validQueuedJobScope(repository string, repositoryID, workflowID int64, workflowPath, ref string, labels []string) bool {
+	owner, repo, _, err := parseRepository(repository)
+	return !(err != nil || repository != owner+"/"+repo || !approvedOrganization.MatchString(owner) ||
+		repositoryID <= 0 || workflowID <= 0 || !validQueuedBranchRef(ref) ||
+		!strings.HasPrefix(workflowPath, ".github/workflows/") || path.Clean(workflowPath) != workflowPath ||
+		strings.ContainsAny(workflowPath, "\\\x00\r\n\t?#@") ||
+		(!strings.HasSuffix(workflowPath, ".yml") && !strings.HasSuffix(workflowPath, ".yaml")) ||
+		!exactRunnerObservationLabels(labels, labels))
 }
 
 // Keep this ordinary branch validation separate from the approved-head pilot's
@@ -135,10 +141,14 @@ func (o *QueuedJobObserver) Verify(ctx context.Context) (QueuedJobObservation, e
 }
 
 func (o *QueuedJobObserver) resolveScoped(ctx context.Context) (InstallationCredential, error) {
-	cred, err := o.resolve(ctx, o.binding)
-	if err != nil || cred.binding != o.binding || !strings.EqualFold(cred.organization, o.owner) ||
+	return resolveQueuedObservationScope(ctx, o.binding, o.owner, o.target.RepositoryID, o.resolve)
+}
+
+func resolveQueuedObservationScope(ctx context.Context, binding InstallationBinding, owner string, repositoryID int64, resolve InstallationCredentialResolver) (InstallationCredential, error) {
+	cred, err := resolve(ctx, binding)
+	if err != nil || cred.binding != binding || !strings.EqualFold(cred.organization, owner) ||
 		strings.TrimSpace(cred.token) == "" || !time.Now().Before(cred.expires) || ctx.Err() != nil ||
-		cred.scope == nil || !cred.scope.actionsRead || !slices.Contains(cred.scope.repositoryIDs, o.target.RepositoryID) {
+		cred.scope == nil || !cred.scope.actionsRead || !slices.Contains(cred.scope.repositoryIDs, repositoryID) {
 		return InstallationCredential{}, ErrRunnerObservationRefused
 	}
 	return cred, nil
@@ -209,28 +219,42 @@ func (o *QueuedJobObserver) matchesQueuedJob(body []byte) bool {
 		if job.ID != o.target.JobID {
 			continue
 		}
-		// Required IDs may be null or zero when not yet assigned, but absence
-		// is not evidence. A nonempty runner/group name contradicts unassigned.
-		if _, err := runnerObservationObject(raw, "id", "run_id", "head_sha", "head_branch", "status", "conclusion", "labels", "runner_id", "runner_group_id", "runner_name", "runner_group_name"); err != nil {
-			return false
-		}
-		if job.HeadSHA != o.target.HeadSHA || job.Status != "queued" || job.Conclusion != "" ||
-			job.RunnerID != 0 || job.RunnerGroupID != 0 || job.RunnerName != "" || job.RunnerGroupName != "" ||
-			!exactRunnerObservationLabels(o.target.Labels, job.Labels) {
-			return false
-		}
-		// The attempt endpoint scopes all jobs. GitHub documents head_branch
-		// as required but nullable, and some representations expose
-		// run_attempt; refuse conflicting non-null values.
-		var optional struct {
-			Attempt *int64  `json:"run_attempt"`
-			Branch  *string `json:"head_branch"`
-		}
-		if json.Unmarshal(raw, &optional) != nil || (optional.Attempt != nil && *optional.Attempt != o.target.Attempt) ||
-			(optional.Branch != nil && *optional.Branch != strings.TrimPrefix(o.target.Ref, "refs/heads/")) {
+		selected, ok := decodeObservedAttemptJob(raw, o.target)
+		if !ok || !isQueuedUnassignedJob(selected, o.target.Labels) {
 			return false
 		}
 		found = true
 	}
 	return found
+}
+
+// decodeObservedAttemptJob checks the complete attempt-scoped job identity,
+// independent of whether the job is presently eligible for discovery.
+func decodeObservedAttemptJob(raw []byte, target QueuedJobTarget) (GitHubWorkflowJob, bool) {
+	if _, err := runnerObservationObject(raw, "id", "run_id", "head_sha", "head_branch", "status", "conclusion", "labels", "runner_id", "runner_group_id", "runner_name", "runner_group_name"); err != nil {
+		return GitHubWorkflowJob{}, false
+	}
+	var job GitHubWorkflowJob
+	if json.Unmarshal(raw, &job) != nil || job.ID <= 0 || job.RunID != target.RunID ||
+		job.HeadSHA != target.HeadSHA || job.RunnerID < 0 || job.RunnerGroupID < 0 ||
+		!attemptJobState(job.Status, job.Conclusion) || !exactRunnerObservationLabels(job.Labels, job.Labels) {
+		return GitHubWorkflowJob{}, false
+	}
+	// The exact attempt endpoint scopes all jobs. Required head_branch may be
+	// null, and an optional run_attempt must match when present.
+	var optional struct {
+		Attempt *int64  `json:"run_attempt"`
+		Branch  *string `json:"head_branch"`
+	}
+	if json.Unmarshal(raw, &optional) != nil || (optional.Attempt != nil && *optional.Attempt != target.Attempt) ||
+		(optional.Branch != nil && *optional.Branch != strings.TrimPrefix(target.Ref, "refs/heads/")) {
+		return GitHubWorkflowJob{}, false
+	}
+	return job, true
+}
+
+func isQueuedUnassignedJob(job GitHubWorkflowJob, labels []string) bool {
+	return job.Status == "queued" && job.Conclusion == "" &&
+		job.RunnerID == 0 && job.RunnerGroupID == 0 && job.RunnerName == "" && job.RunnerGroupName == "" &&
+		exactRunnerObservationLabels(labels, job.Labels)
 }

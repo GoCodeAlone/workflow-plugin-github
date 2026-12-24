@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // All fields come from independently approved, durable operation evidence.
@@ -244,30 +242,8 @@ func (o *AttemptJobObserver) read(
 }
 
 func readAttemptJobObservation(ctx context.Context, client *http.Client, endpoint, token string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	body, err := readStrictGitHubObservation(ctx, client, endpoint, token)
 	if err != nil {
-		return nil, ErrRunnerObservationRefused
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
-	resp, err := client.Do(req)
-	if err != nil || resp == nil || resp.Body == nil {
-		return nil, ErrRunnerObservationRefused
-	}
-	if resp.StatusCode != http.StatusOK ||
-		len(resp.Header.Values("Link")) != 0 ||
-		resp.ContentLength > maxApprovedDispatchResponseBytes {
-		_ = resp.Body.Close()
-		return nil, ErrRunnerObservationRefused
-	}
-	body, readErr := io.ReadAll(io.LimitReader(
-		resp.Body, maxApprovedDispatchResponseBytes+1,
-	))
-	closeErr := resp.Body.Close()
-	if readErr != nil || closeErr != nil || ctx.Err() != nil ||
-		len(body) > maxApprovedDispatchResponseBytes ||
-		!utf8.Valid(body) || !approvedUniqueJSON(body) {
 		return nil, ErrRunnerObservationRefused
 	}
 	return body, nil
