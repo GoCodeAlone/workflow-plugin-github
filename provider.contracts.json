@@ -36,6 +36,24 @@
           "path": "schemas/github-runner-ephemeral-job-output.schema.json"
         }
       ]
+    },
+    {
+      "id": "github.runner_provider.managed_attach.v1",
+      "path": "contracts/github-runner-managed-attach.json",
+      "schemas": [
+        {
+          "ref": "schema://providers/workflow-plugin-github/github-runner/v1",
+          "path": "schemas/github-runner-provider.schema.json"
+        },
+        {
+          "ref": "schema://providers/workflow-plugin-github/github-runner/operations/managed_attach/input/v1",
+          "path": "schemas/github-runner-managed-attach-input.schema.json"
+        },
+        {
+          "ref": "schema://providers/workflow-plugin-github/github-runner/operations/ephemeral_runner_job/output/v1",
+          "path": "schemas/github-runner-ephemeral-job-output.schema.json"
+        }
+      ]
     }
   ]
 }

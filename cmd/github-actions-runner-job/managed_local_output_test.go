@@ -20,7 +20,7 @@ func TestManagedLocalOutputActualEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"capture_deadline", "collected", "local_only", "exit_error", "missing_output", "unsupported", "disabled"} {
+	for _, mode := range []string{"capture_deadline", "collected", "local_only", "exit_error", "missing_output", "no_artifact_paths", "unsupported", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			var env map[string]any
 			if json.Unmarshal(raw, &env) != nil {
@@ -29,7 +29,9 @@ func TestManagedLocalOutputActualEntry(t *testing.T) {
 			input := env["input"].(map[string]any)
 			input["task_id"] = "synthetic-pilot-task"
 			input["worker_id"] = "synthetic-worker"
-			input["artifact_paths"] = []string{"result.txt"}
+			if mode != "no_artifact_paths" {
+				input["artifact_paths"] = []string{"result.txt"}
+			}
 			encoded, _ := json.Marshal(input)
 			var req internal.EphemeralRunnerJobRequest
 			if json.Unmarshal(encoded, &req) != nil {

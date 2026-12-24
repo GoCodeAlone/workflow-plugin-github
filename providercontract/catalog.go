@@ -16,6 +16,10 @@ import (
 )
 
 const (
+	GitHubRunnerManagedAttachContractID         = "github.runner_provider.managed_attach.v1"
+	GitHubRunnerManagedAttachContractPath       = "contracts/github-runner-managed-attach.json"
+	GitHubRunnerManagedAttachInputSchemaRef     = "schema://providers/workflow-plugin-github/github-runner/operations/managed_attach/input/v1"
+	GitHubRunnerManagedAttachInputSchemaPath    = "schemas/github-runner-managed-attach-input.schema.json"
 	GitHubRunnerApprovedDispatchContractID      = "github.runner_provider.approved_dispatch.v1"
 	GitHubRunnerApprovedDispatchContractPath    = "contracts/github-runner-approved-dispatch.json"
 	GitHubRunnerApprovedDispatchInputSchemaRef  = "schema://providers/workflow-plugin-github/github-runner/operations/approved_dispatch/input/v1"

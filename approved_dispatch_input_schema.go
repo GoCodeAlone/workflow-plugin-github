@@ -36,13 +36,15 @@ func ValidateApprovedDispatchRunnerJobInput(input json.RawMessage) error {
 }
 
 // ValidateEphemeralRunnerJobInputForContract requires an explicitly selected
-// catalog contract. Neither schema falls back to the other on failure.
+// catalog contract. No schema falls back to another on failure.
 func ValidateEphemeralRunnerJobInputForContract(contractID string, input json.RawMessage) error {
 	switch contractID {
 	case providercontract.GitHubRunnerContractID:
 		return ValidateEphemeralRunnerJobInput(input)
 	case providercontract.GitHubRunnerApprovedDispatchContractID:
 		return ValidateApprovedDispatchRunnerJobInput(input)
+	case providercontract.GitHubRunnerManagedAttachContractID:
+		return ValidateManagedAttachRunnerJobInput(input)
 	default:
 		return fmt.Errorf("unsupported runner provider contract")
 	}

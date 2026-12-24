@@ -7,10 +7,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/GoCodeAlone/workflow-plugin-github/internal"
 )
 
 var errManagedListener = errors.New("managed listener stopped; server lifecycle confirmation required")
@@ -86,16 +90,56 @@ func newManagedListenerWithCapture(c managedListenerConfig, capture func(context
 		if ctx == nil || ctx.Err() != nil || launch.componentRef != c.ComponentRef || launch.componentDigest != c.ComponentDigest || validateManagedListenerRuntime(c) != nil || !time.Now().Before(launch.ackDeadline) || !time.Now().Before(launch.expires) {
 			return errManagedListener
 		}
+		// The new contract is Linux-only, independently of a signed descriptor
+		// or portable parser. Do not launch/probe any native non-Linux runner.
+		if launch.request.Mode == internal.EphemeralRunnerJobModeAttachToQueued && runtime.GOOS != "linux" {
+			return errManagedListener
+		}
+		// This entry owns the standalone driver process and its child process tree.
+		if prepareRunnerProcessIsolation() != nil {
+			return errManagedListener
+		}
+		if launch.request.Mode == internal.EphemeralRunnerJobModeAttachToQueued {
+			// Reuse the established runtime probes before spending the one-use
+			// JIT. Never start a runner if a declared capability is absent.
+			required := make(map[string]bool, len(launch.request.RequiredRuntimeCaps))
+			for _, cap := range launch.request.RequiredRuntimeCaps {
+				cap = strings.ToLower(strings.TrimSpace(cap))
+				if cap == "" {
+					return errManagedListener
+				}
+				required[cap] = true
+			}
+			// Optional tools must not consume the finite ACK budget unless
+			// this job actually needs them. Baseline runner probing remains
+			// unconditional in the common detector.
+			lookPath := func(tool string) (string, error) {
+				if !required[tool] && !(required["iac"] && (tool == "terraform" || tool == "tofu")) {
+					return "", exec.ErrNotFound
+				}
+				return exec.LookPath(tool)
+			}
+			if protectProviderProcessSecrets() != nil {
+				return errManagedListener
+			}
+			probeCtx, stop := context.WithDeadline(ctx, launch.ackDeadline)
+			caps := detectRuntimeCapabilities(probeCtx, c.RunnerDir, lookPath, probeRuntimeExecutable)
+			expired := probeCtx.Err() != nil
+			stop()
+			// Reap any owned probe descendants before beginning the runner.
+			if cleanupDetachedRunnerProcesses() != nil {
+				return errManagedListener
+			}
+			if expired || internal.RequireEphemeralRunnerCapabilities(launch.request.RequiredRuntimeCaps, caps) != nil || !time.Now().Before(launch.ackDeadline) || !time.Now().Before(launch.expires) {
+				return errManagedListener
+			}
+		}
 		duration := c.MaxDuration
 		if launch.request.TimeoutSeconds > 0 && time.Duration(launch.request.TimeoutSeconds)*time.Second < duration {
 			duration = time.Duration(launch.request.TimeoutSeconds) * time.Second
 		}
 		work, cancel := context.WithTimeout(ctx, duration)
 		defer cancel()
-		// This entry owns the standalone driver process and its child process tree.
-		if prepareRunnerProcessIsolation() != nil {
-			return errManagedListener
-		}
 		// Use the existing JIT command, filtered environment and process-group hooks.
 		driver := runnerDriver{runnerDir: c.RunnerDir}
 		child, err := driver.startRunner(work, launch.encodedJIT)

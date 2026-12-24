@@ -81,7 +81,7 @@ func TestApprovedDispatchReleaseContractAssets(t *testing.T) {
 		}
 	}
 	var hooks []string
-	for _, path := range []string{GitHubRunnerContractPath, GitHubRunnerApprovedDispatchContractPath} {
+	for _, path := range []string{GitHubRunnerContractPath, GitHubRunnerApprovedDispatchContractPath, GitHubRunnerManagedAttachContractPath} {
 		expected := []string{
 			`cp ` + path + ` "{{ .Env.GORELEASER_RENDER_DIR }}/` + path + `"`,
 			`sed -i.bak 's/"version": "v.*"/"version": "v{{ .Version }}"/' "{{ .Env.GORELEASER_RENDER_DIR }}/` + path + `" && rm -f "{{ .Env.GORELEASER_RENDER_DIR }}/` + path + `.bak"`,
@@ -121,7 +121,7 @@ func TestApprovedDispatchReleaseContractAssets(t *testing.T) {
 	if _, err := LoadCatalog(os.DirFS(render)); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{GitHubRunnerContractPath, GitHubRunnerApprovedDispatchContractPath} {
+	for _, path := range []string{GitHubRunnerContractPath, GitHubRunnerApprovedDispatchContractPath, GitHubRunnerManagedAttachContractPath} {
 		raw, err := os.ReadFile(filepath.Join(render, path))
 		if err != nil {
 			t.Fatal(err)

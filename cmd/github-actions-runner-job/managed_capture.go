@@ -26,15 +26,17 @@ func runManagedCaptureWorker(input io.Reader) error {
 	var in managedCaptureInput
 	d := json.NewDecoder(io.LimitReader(input, maxAgentConfirmedRecord+1))
 	d.DisallowUnknownFields()
-	if decodeExactlyOneJSON(d, &in) != nil || !filepath.IsAbs(in.RunnerDir) || len(in.Request.ArtifactPaths) == 0 {
+	if decodeExactlyOneJSON(d, &in) != nil || !filepath.IsAbs(in.RunnerDir) || (len(in.Request.ArtifactPaths) == 0 && in.Request.Mode != internal.EphemeralRunnerJobModeAttachToQueued) {
 		return errManagedListener
 	}
-	driver := runnerDriver{req: in.Request, runnerDir: in.RunnerDir}
-	artifacts, err := driver.copyWorkloadOutputs(in.Request.ArtifactPaths)
-	if err != nil {
-		return errManagedListener
+	if len(in.Request.ArtifactPaths) > 0 {
+		driver := runnerDriver{req: in.Request, runnerDir: in.RunnerDir}
+		artifacts, err := driver.copyWorkloadOutputs(in.Request.ArtifactPaths)
+		if err != nil {
+			return errManagedListener
+		}
+		in.Result.WorkloadArtifacts = artifacts
 	}
-	in.Result.WorkloadArtifacts = artifacts
 	if writeProofArtifact(in.Result) != nil {
 		return errManagedListener
 	}
@@ -42,7 +44,7 @@ func runManagedCaptureWorker(input io.Reader) error {
 }
 
 func captureManagedOutputs(ctx context.Context, c managedListenerConfig, launch agentConfirmedLaunch, stdout io.Writer) error {
-	if ctx == nil || ctx.Err() != nil || len(launch.request.ArtifactPaths) == 0 {
+	if ctx == nil || ctx.Err() != nil || (len(launch.request.ArtifactPaths) == 0 && launch.request.Mode != internal.EphemeralRunnerJobModeAttachToQueued) {
 		return errManagedListener
 	}
 	cwd, err := os.Getwd()
@@ -88,7 +90,14 @@ func captureManagedOutputs(ctx context.Context, c managedListenerConfig, launch 
 	}
 	// Only a complete child result can be promoted. No partial artifacts from a
 	// canceled or blocked collector are exposed through the ordinary output.
-	names := []string{workloadArtifactArchiveName, proofArtifactName}
+	names := []string{proofArtifactName}
+	output := dynamicProviderOutput{Artifacts: []string{proofArtifactName}}
+	if len(launch.request.ArtifactPaths) > 0 {
+		// Preserve archive-before-proof promotion order and proof-before-
+		// archive output order used by the existing dispatch package.
+		names = []string{workloadArtifactArchiveName, proofArtifactName}
+		output.Artifacts = append(output.Artifacts, workloadArtifactArchiveName)
+	}
 	promoted := []string{}
 	complete := false
 	defer func() {
@@ -108,7 +117,6 @@ func captureManagedOutputs(ctx context.Context, c managedListenerConfig, launch 
 		}
 		promoted = append(promoted, name)
 	}
-	output := dynamicProviderOutput{Artifacts: []string{proofArtifactName, workloadArtifactArchiveName}}
 	if ctx.Err() != nil || githubplugin.ValidateEphemeralRunnerJobOutput(output) != nil {
 		return errManagedListener
 	}

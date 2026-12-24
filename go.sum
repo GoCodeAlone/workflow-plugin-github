@@ -25,6 +25,8 @@ github.com/GoCodeAlone/workflow v0.86.0 h1:9NatmWg2120RHDFesltawOAS7jJvzyJ4k9Q+5
 github.com/GoCodeAlone/workflow v0.86.0/go.mod h1:WaH+HhX8lrmoGu/vQjkyloZTydUWZVVRo9KFJsZAUtI=
 github.com/GoCodeAlone/workflow-plugin-compute-core v0.8.3 h1:CIu6hIUXJx6PbmTq1xP9RKNuXJ9kBsIiJQoRuBvyj2U=
 github.com/GoCodeAlone/workflow-plugin-compute-core v0.8.3/go.mod h1:Dsw3miQN8eenpDaLzo/p0TolGtI7NyETkf9abAHZKSM=
+github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.8.0 h1:prcbrrLS4PAgVA9lyz+fTMCLr2zWQFbRSxa13pRtRHg=
+github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.8.0/go.mod h1:l2oNIgiSlZxf6UJCTS9uQsA6EG2zdzEgJj/acxg8Sbs=
 github.com/GoCodeAlone/yaegi v0.17.2 h1:WK6Y6e0t1a6U7r+S2dN3CGWW1PizYD3zO0zneToZPxM=
 github.com/GoCodeAlone/yaegi v0.17.2/go.mod h1:z5Pr6Wse6QJcQvpgxTxzMAevFarH0N37TG88Y9dprx0=
 github.com/IBM/sarama v1.50.3 h1:zpY2iZYmt+z+0Bo3aYF+cD48OBt2hIgiDPZUuZKTXcc=
