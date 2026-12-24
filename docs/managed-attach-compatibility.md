@@ -103,3 +103,24 @@ authorize cleanup, or settle a bill. The host must compare actual assignment
 against durable operation/lease custody, verify its own absence-of-execution
 conditions and atomically reconcile the exact admission. Existing managed
 attempt observation continues to require its own exact acknowledged runner.
+
+### runnerapi v0.12.0: optional compatible-job census
+
+Existing `Discover` callers retain their exact-label behavior and require no
+migration. For a dedicated, independently verified repository/workflow runner
+group, an unattended admission host may additionally call
+`VerifySingleCompatible(ctx, rawManagedInput)` with the exact managed input
+compiled for the previously selected job. It scans the bounded active
+inventory of that workflow without filtering to the selected branch/event,
+checks job labels against the actual compiled registration labels (including
+the registration-only name), and requires exactly the selected compatible job.
+Unknown or non-ASCII/control labels on nonterminal jobs, competing compatible
+jobs, unsupported active states, unexpected scope, and partial reads fail
+closed. The previous exact discovery API is unchanged.
+
+This optional check is not a GitHub reservation or proof of exclusive runner
+group policy. The caller must separately verify the actual approved group and
+workflow scope, retain atomic durable admission/lease deduplication, and
+reconcile actual assignment and terminal outcomes. Do not enable unattended
+admission merely by upgrading the Go module; keep the existing explicit
+managed attachment path available. No new credential or webhook is required.

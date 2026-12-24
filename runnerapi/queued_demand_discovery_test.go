@@ -18,6 +18,21 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 		want error
 	}{
 		{"push", nil}, {"dispatch", nil}, {"label_case", nil}, {"other_job", nil},
+		{"compatible_subset", ErrQueuedDemandAmbiguous},
+		{"compatible_single", nil}, {"compatible_extra", ErrQueuedDemandAmbiguous}, {"compatible_unique_name", ErrQueuedDemandAmbiguous},
+		{"compatible_assigned", nil}, {"compatible_partial_subset", ErrQueuedDemandUncertain},
+		{"compatible_waiting_job", ErrQueuedDemandUncertain}, {"compatible_inprogress_unassigned", ErrQueuedDemandUncertain},
+		{"compatible_inprogress_assigned", nil}, {"compatible_completed_unassigned", nil},
+		{"compatible_invalid_input", ErrQueuedDemandUncertain}, {"compatible_input_scope", ErrQueuedDemandUncertain},
+		{"compatible_rate_limit", ErrQueuedDemandRateLimited}, {"compatible_cancel", context.Canceled},
+		{"compatible_other_run", ErrQueuedDemandAmbiguous}, {"compatible_wrong_event", ErrQueuedDemandUncertain},
+		{"compatible_wrong_branch", ErrQueuedDemandUncertain}, {"compatible_waiting_run", ErrQueuedDemandUncertain},
+		{"compatible_pagination_runs", ErrQueuedDemandIncomplete}, {"compatible_pagination_jobs", ErrQueuedDemandIncomplete},
+		{"compatible_only_subset", ErrQueuedDemandAbsent}, {"compatible_target_changed", ErrQueuedDemandUncertain},
+		{"compatible_group_only", ErrQueuedDemandUncertain}, {"compatible_legacy_subset", nil},
+		{"compatible_nonascii", ErrQueuedDemandUncertain}, {"compatible_control", ErrQueuedDemandUncertain},
+		{"compatible_nonascii_waiting", ErrQueuedDemandUncertain}, {"compatible_nonascii_completed", nil},
+		{"compatible_legacy_nonascii", nil},
 		{"empty", ErrQueuedDemandAbsent}, {"no_jobs", ErrQueuedDemandAbsent},
 		{"labels", ErrQueuedDemandAbsent}, {"assigned", ErrQueuedDemandAbsent}, {"partial_assignment", ErrQueuedDemandUncertain},
 		{"completed_job", ErrQueuedDemandAbsent}, {"waiting_job", ErrQueuedDemandAbsent},
@@ -43,6 +58,7 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := queuedTarget()
+			census := strings.HasPrefix(tc.name, "compatible_") && !strings.HasPrefix(tc.name, "compatible_legacy_")
 			if tc.name == "dispatch" {
 				target.Event = "workflow_dispatch"
 			}
@@ -125,20 +141,35 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 				case "/repos/Example/repo/actions/workflows/20/runs":
 					listReads++
 					q := r.URL.Query()
-					if q.Get("branch") != "release/one" || (q.Get("event") != "push" && q.Get("event") != "workflow_dispatch") || (q.Get("status") != "queued" && q.Get("status") != "in_progress") || q.Get("per_page") != "20" || len(q) != 4 {
+					if census {
+						if len(q) != 2 || q.Get("per_page") != "20" || (q.Get("status") != "queued" && q.Get("status") != "in_progress" && q.Get("status") != "requested" && q.Get("status") != "waiting" && q.Get("status") != "pending") {
+							t.Fatalf("unexpected census query %s", r.URL.RawQuery)
+						}
+					} else if q.Get("branch") != "release/one" || (q.Get("event") != "push" && q.Get("event") != "workflow_dispatch") || (q.Get("status") != "queued" && q.Get("status") != "in_progress") || q.Get("per_page") != "20" || len(q) != 4 {
 						t.Fatalf("unexpected query %s", r.URL.RawQuery)
 					}
 					rows := []any{}
-					if q.Get("event") == target.Event && q.Get("status") == "in_progress" && tc.name != "empty" {
+					if (census || q.Get("event") == target.Event) && q.Get("status") == "in_progress" && tc.name != "empty" {
 						m := run(target.RunID)
 						mutateRun(m)
+						if tc.name == "compatible_wrong_event" {
+							m["event"] = "schedule"
+						}
+						if tc.name == "compatible_wrong_branch" {
+							m["head_branch"] = "other"
+						}
 						rows = append(rows, m)
-						if tc.name == "multiple_runs" || tc.name == "later_partial_jobs" || tc.name == "later_rate_limit" {
+						if tc.name == "multiple_runs" || tc.name == "later_partial_jobs" || tc.name == "later_rate_limit" || tc.name == "compatible_other_run" {
 							rows = append(rows, run(31))
 						}
 						if tc.name == "duplicate_run" {
 							rows = append(rows, m)
 						}
+					}
+					if tc.name == "compatible_waiting_run" && q.Get("status") == "waiting" {
+						m := run(31)
+						m["status"] = "waiting"
+						rows = append(rows, m)
 					}
 					total := any(len(rows))
 					switch tc.name {
@@ -148,9 +179,9 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 						total = 21
 					case "run_count_null":
 						total = nil
-					case "pagination_runs":
+					case "pagination_runs", "compatible_pagination_runs":
 						header.Set("Link", "<https://api.github.com/next>; rel=\"next\"")
-					case "rate_limit":
+					case "rate_limit", "compatible_rate_limit":
 						status = http.StatusTooManyRequests
 					case "rate_limit_403":
 						status = http.StatusForbidden
@@ -223,6 +254,53 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 						jobs = []any{}
 					case "multiple":
 						jobs = append(jobs, job(id, 41))
+					case "compatible_nonascii", "compatible_control", "compatible_nonascii_waiting", "compatible_nonascii_completed", "compatible_legacy_nonascii", "compatible_subset", "compatible_legacy_subset", "compatible_extra", "compatible_unique_name", "compatible_assigned", "compatible_partial_subset", "compatible_group_only", "compatible_waiting_job", "compatible_inprogress_unassigned", "compatible_inprogress_assigned", "compatible_completed_unassigned":
+						k := job(id, 41)
+						k["labels"] = []string{"self-hosted"}
+						if tc.name == "compatible_extra" {
+							k["labels"] = []string{"wfc-ghp-stg"}
+						}
+						if tc.name == "compatible_unique_name" {
+							compiled, err := CompileManagedQueuedWorkflowInput(compatibleDiscoveryInput(t, target))
+							if err != nil {
+								t.Fatal(err)
+							}
+							k["labels"] = []string{compiled.Spec.RunnerName}
+						}
+						if tc.name == "compatible_assigned" || tc.name == "compatible_inprogress_assigned" {
+							k["runner_id"], k["runner_group_id"], k["runner_name"], k["runner_group_name"] = 99, 12, "runner", "group"
+						}
+						if tc.name == "compatible_partial_subset" {
+							k["runner_id"] = 99
+						}
+						if tc.name == "compatible_group_only" {
+							k["labels"] = []string{}
+						}
+						switch tc.name {
+						case "compatible_nonascii", "compatible_legacy_nonascii":
+							k["labels"] = []string{"ſelf-hosted"}
+						case "compatible_control":
+							k["labels"] = []string{"unrelated", "self\x1f-hosted"}
+						case "compatible_nonascii_waiting":
+							k["labels"], k["status"] = []string{"ſelf-hosted"}, "waiting"
+						case "compatible_nonascii_completed":
+							k["labels"], k["status"], k["conclusion"] = []string{"ſelf-hosted"}, "completed", "cancelled"
+						case "compatible_waiting_job":
+							k["status"] = "waiting"
+						case "compatible_inprogress_unassigned", "compatible_inprogress_assigned":
+							k["status"] = "in_progress"
+						case "compatible_completed_unassigned":
+							k["status"], k["conclusion"] = "completed", "cancelled"
+						}
+						jobs = append(jobs, k)
+					case "compatible_only_subset":
+						j["labels"] = []string{"self-hosted"}
+					case "compatible_target_changed":
+						j["id"] = int64(43)
+					case "compatible_other_run":
+						if id == 31 {
+							j["labels"] = []string{"self-hosted"}
+						}
 					case "other_job":
 						k := job(id, 41)
 						k["labels"] = []string{"ubuntu-latest"}
@@ -234,7 +312,7 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 					if tc.name == "partial_jobs" || (tc.name == "later_partial_jobs" && id == 31) {
 						total++
 					}
-					if tc.name == "pagination_jobs" {
+					if tc.name == "pagination_jobs" || tc.name == "compatible_pagination_jobs" {
 						header.Set("Link", "<https://api.github.com/next>; rel=\"next\"")
 					}
 					if tc.name == "later_rate_limit" && id == 31 {
@@ -262,8 +340,29 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The constructor owns the profile; caller mutation cannot retarget discovery.
+			var raw []byte
+			if census {
+				raw = compatibleDiscoveryInput(t, target)
+				if tc.name == "compatible_invalid_input" {
+					raw = []byte("{}")
+				}
+				if tc.name == "compatible_input_scope" {
+					raw = []byte(strings.Replace(string(raw), target.WorkflowPath, ".github/workflows/other.yml", 1))
+				}
+			}
 			scope.Labels[0] = "mutated"
-			got, err := discovery.Discover(ctx)
+			var got QueuedJobObservation
+			if tc.name == "compatible_cancel" {
+				cancel()
+			}
+			if census {
+				got, err = discovery.VerifySingleCompatible(ctx, raw)
+			} else {
+				got, err = discovery.Discover(ctx)
+			}
+			if (tc.name == "compatible_invalid_input" || tc.name == "compatible_input_scope" || tc.name == "compatible_cancel") && listReads != 0 {
+				t.Fatal("invalid or canceled input accessed provider")
+			}
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err=%v want=%v", err, tc.want)
 			}
@@ -276,7 +375,11 @@ func TestQueuedDemandDiscovery(t *testing.T) {
 			if got.Target.RunID != 30 || got.Target.Attempt != 2 || got.Target.JobID != 40 || got.Target.Event != target.Event || got.Target.HeadSHA != target.HeadSHA || got.ObservedAt.IsZero() || !reflect.DeepEqual(got.Target.Labels, []string{"linux", "self-hosted", "x64"}) {
 				t.Fatalf("wrong observation %#v", got)
 			}
-			if listReads != 4 || runReads[30] < 2 {
+			wantLists := 4
+			if census {
+				wantLists = 5
+			}
+			if listReads != wantLists || runReads[30] < 2 {
 				t.Fatalf("incomplete run observations lists=%d run=%v", listReads, runReads)
 			}
 		})
@@ -306,4 +409,19 @@ func TestQueuedDemandDiscoveryRefusesInvalidTrustedScope(t *testing.T) {
 			t.Fatal("invalid scope accepted")
 		}
 	}
+}
+
+func compatibleDiscoveryInput(t *testing.T, target QueuedJobTarget) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"mode": "attach_to_queued", "environment": "stg", "os": "linux", "architecture": "amd64", "worker_id": "worker", "task_id": "task",
+		"organization": "Example", "repository": target.Repository, "workflow": "20", "workflow_path": target.WorkflowPath, "event": target.Event, "ref": target.Ref,
+		"expected_head_sha": target.HeadSHA, "expected_repository_id": target.RepositoryID, "expected_run_attempt": target.Attempt,
+		"workflow_run_id": target.RunID, "workflow_job_id": target.JobID, "expected_runner_group_id": 50, "runner_group": "managed",
+		"require_preflight": true, "required_job_labels": []string{"self-hosted", "linux", "X64"}, "timeout_seconds": 120,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
