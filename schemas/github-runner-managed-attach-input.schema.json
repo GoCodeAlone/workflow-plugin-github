@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://providers/workflow-plugin-github/github-runner/operations/managed_attach/input/v1",
+  "title": "GitHub managed queued job input",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "const": "attach_to_queued"
+    },
+    "environment": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "os": {
+      "const": "linux"
+    },
+    "worker_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "organization": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[^/\\s]+/[^/\\s]+$"
+    },
+    "workflow": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,18}$"
+    },
+    "ref": {
+      "type": "string",
+      "pattern": "^refs/heads/.+$"
+    },
+    "artifact_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+        "maxLength": 1024,
+        "not": {
+          "pattern": "(^|/)\\.{1,2}(/|$)"
+        }
+      },
+      "uniqueItems": true,
+      "maxItems": 64
+    },
+    "runner_group": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "require_preflight": {
+      "const": true
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 21600
+    },
+    "required_runtime_caps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "uniqueItems": true,
+      "maxItems": 64
+    },
+    "architecture": {
+      "enum": [
+        "amd64",
+        "arm64"
+      ]
+    },
+    "workflow_path": {
+      "type": "string",
+      "pattern": "^\\.github/workflows/.*\\.ya?ml$"
+    },
+    "event": {
+      "enum": [
+        "push",
+        "workflow_dispatch"
+      ]
+    },
+    "expected_head_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "expected_repository_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "expected_run_attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "workflow_run_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "workflow_job_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "expected_runner_group_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "required_job_labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "mode",
+    "environment",
+    "os",
+    "worker_id",
+    "task_id",
+    "organization",
+    "repository",
+    "workflow",
+    "ref",
+    "runner_group",
+    "require_preflight",
+    "timeout_seconds",
+    "architecture",
+    "workflow_path",
+    "event",
+    "expected_head_sha",
+    "expected_repository_id",
+    "expected_run_attempt",
+    "workflow_run_id",
+    "workflow_job_id",
+    "expected_runner_group_id",
+    "required_job_labels"
+  ]
+}

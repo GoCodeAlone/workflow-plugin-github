@@ -127,10 +127,7 @@ func (j *EphemeralRunnerJob) Run(ctx context.Context, req EphemeralRunnerJobRequ
 	}
 	failureResult := EphemeralRunnerJobResult{CleanupStatus: "skipped"}
 	fillEphemeralRunnerResult(&failureResult, req, spec)
-	requiredCapabilities := make([]string, 0, len(req.RequiredRuntimeCaps)+1)
-	requiredCapabilities = append(requiredCapabilities, "github-actions-runner")
-	requiredCapabilities = append(requiredCapabilities, req.RequiredRuntimeCaps...)
-	if err := requireEphemeralRunnerCapabilities(requiredCapabilities, req.RuntimeCaps); err != nil {
+	if err := RequireEphemeralRunnerCapabilities(req.RequiredRuntimeCaps, req.RuntimeCaps); err != nil {
 		return failureResult, err
 	}
 	if j == nil || j.driver == nil {
@@ -190,6 +187,15 @@ func fillEphemeralRunnerResult(result *EphemeralRunnerJobResult, req EphemeralRu
 	if result.TaskID == "" {
 		result.TaskID = req.TaskID
 	}
+}
+
+// RequireEphemeralRunnerCapabilities checks the baseline runner and additional
+// required capabilities for both managed and legacy execution paths.
+func RequireEphemeralRunnerCapabilities(required, advertised []string) error {
+	requiredCapabilities := make([]string, 0, len(required)+1)
+	requiredCapabilities = append(requiredCapabilities, "github-actions-runner")
+	requiredCapabilities = append(requiredCapabilities, required...)
+	return requireEphemeralRunnerCapabilities(requiredCapabilities, advertised)
 }
 
 func requireEphemeralRunnerCapabilities(required, advertised []string) error {

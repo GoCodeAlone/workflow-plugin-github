@@ -69,6 +69,11 @@ hostname verification remain enabled.
 workflow-compute should point at that service with
 `COMPUTE_GITHUB_RUNNER_PROVIDER_URL` and
 `COMPUTE_GITHUB_RUNNER_PROVIDER_TOKEN`; it should not receive `GITHUB_TOKEN`.
+The explicit [server-managed queued attachment contract](docs/managed-attach-compatibility.md)
+adds an agent-confirmed, sidecar-free worker path and preserves the existing
+dispatch and legacy contracts. Server admission and assignment verification are
+separate from worker execution.
+
 The `ephemeral_runner_job` operation uses the authenticated JIT endpoint, starts
 the bundled listener with `run.sh --jitconfig`, and unregisters only the exact
 provider-owned JIT runner ID recorded in the ownership journal. Workload outputs

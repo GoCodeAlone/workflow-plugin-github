@@ -14,10 +14,12 @@ before:
     - 'cp plugin.json "{{ .Env.GORELEASER_RENDER_DIR }}/plugin.json"'
     - 'cp contracts/github-runner-provider.json "{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-provider.json"'
     - 'cp contracts/github-runner-approved-dispatch.json "{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-approved-dispatch.json"'
+    - 'cp contracts/github-runner-managed-attach.json "{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-managed-attach.json"'
     - "sed -i.bak 's/\"version\": \".*\"/\"version\": \"{{ .Version }}\"/' \"{{ .Env.GORELEASER_RENDER_DIR }}/plugin.json\" && rm -f \"{{ .Env.GORELEASER_RENDER_DIR }}/plugin.json.bak\""
     - "sed -i.bak 's#/download/v[^/]*/#/download/v{{ .Version }}/#g' \"{{ .Env.GORELEASER_RENDER_DIR }}/plugin.json\" && rm -f \"{{ .Env.GORELEASER_RENDER_DIR }}/plugin.json.bak\""
     - "sed -i.bak 's/\"version\": \"v.*\"/\"version\": \"v{{ .Version }}\"/' \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-provider.json\" && rm -f \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-provider.json.bak\""
     - "sed -i.bak 's/\"version\": \"v.*\"/\"version\": \"v{{ .Version }}\"/' \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-approved-dispatch.json\" && rm -f \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-approved-dispatch.json.bak\""
+    - "sed -i.bak 's/\"version\": \"v.*\"/\"version\": \"v{{ .Version }}\"/' \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-managed-attach.json\" && rm -f \"{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-managed-attach.json.bak\""
 
 builds:
   - id: github-cli
@@ -98,9 +100,12 @@ archives:
         dst: contracts/github-runner-provider.json
       - src: "{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-approved-dispatch.json"
         dst: contracts/github-runner-approved-dispatch.json
+      - src: "{{ .Env.GORELEASER_RENDER_DIR }}/contracts/github-runner-managed-attach.json"
+        dst: contracts/github-runner-managed-attach.json
       - schemas/github-runner-provider.schema.json
       - schemas/github-runner-ephemeral-job-input.schema.json
       - schemas/github-runner-approved-dispatch-input.schema.json
+      - schemas/github-runner-managed-attach-input.schema.json
       - schemas/github-runner-ephemeral-job-output.schema.json
       - schemas/github-runner-retained-config.schema.json
       - examples/github-runner-retained-config.json

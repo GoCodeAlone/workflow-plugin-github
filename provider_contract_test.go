@@ -293,7 +293,7 @@ func TestProviderContractCatalogDiscoversGitHubRunnerContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load provider contract catalog: %v", err)
 	}
-	if catalog.Version != "1" || len(catalog.Contracts) != 2 {
+	if catalog.Version != "1" || len(catalog.Contracts) != 3 {
 		t.Fatalf("provider contract catalog = %+v", catalog)
 	}
 	ref := catalog.Contracts[0]

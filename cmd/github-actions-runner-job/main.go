@@ -280,6 +280,12 @@ func (e dynamicProviderEnvelope) validate() error {
 	if err != nil {
 		return err
 	}
+	if config.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
+		if e.ServerManagedHandoff == nil {
+			return errAgentConfirmedRecord
+		}
+		return githubplugin.ValidateEphemeralRunnerJobInputForContract(config.ContractID, e.Input)
+	}
 	if len(e.Input) == 0 || !json.Valid(e.Input) {
 		return fmt.Errorf("input must be valid JSON")
 	}
@@ -321,7 +327,7 @@ func decodeProviderConfig(raw json.RawMessage) (compute.ProviderConfig, error) {
 	if err := config.Validate(); err != nil {
 		return compute.ProviderConfig{}, fmt.Errorf("validate provider_config: %w", err)
 	}
-	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || (config.ContractID != providercontract.GitHubRunnerContractID && config.ContractID != providercontract.GitHubRunnerApprovedDispatchContractID) {
+	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || (config.ContractID != providercontract.GitHubRunnerContractID && config.ContractID != providercontract.GitHubRunnerApprovedDispatchContractID && config.ContractID != providercontract.GitHubRunnerManagedAttachContractID) {
 		return compute.ProviderConfig{}, fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner and an explicitly supported contract")
 	}
 	return config, nil

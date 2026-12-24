@@ -7,11 +7,14 @@ import (
 	"errors"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
+	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
 )
 
 const agentConfirmedContract = "compute.provider-agent-confirmed.v1"
@@ -161,17 +164,6 @@ func parseAgentConfirmed(e dynamicProviderEnvelope, now time.Time) (agentConfirm
 	if e.validate() != nil {
 		return refuse()
 	}
-	req, err := decodeEphemeralRunnerRequest(e.Input)
-	if err != nil {
-		return refuse()
-	}
-	spec, err := internal.BuildEphemeralRunnerJobSpec(req)
-	if err != nil {
-		return refuse()
-	}
-	if req.Mode != internal.EphemeralRunnerJobModeDispatchThenWait || req.DispatchContract != internal.ApprovedDispatchContractV1 {
-		return refuse()
-	}
 	var configKeys map[string]json.RawMessage
 	if decodeAgentObject(b.ProviderConfig, &configKeys, "plugin_id", "provider_id", "contract_id", "version", "config_ref", "config_digest") != nil {
 		return refuse()
@@ -183,6 +175,36 @@ func parseAgentConfirmed(e dynamicProviderEnvelope, now time.Time) (agentConfirm
 	ec, err := decodeProviderConfig(e.ProviderConfig)
 	if err != nil || bc != ec {
 		return refuse()
+	}
+	var req internal.EphemeralRunnerJobRequest
+	var spec internal.EphemeralRunnerJobSpec
+	if ec.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
+		// New attach never accepts caller-selected sidecar authority. The
+		// released compiler binds the job, registration inventory and launch
+		// parameters to the same digest independently computed by the server.
+		if decodeAgentObject(e.ProviderConfig, &configKeys, "plugin_id", "provider_id", "contract_id", "version", "config_ref", "config_digest") != nil {
+			return refuse()
+		}
+		compiled, err := runnerapi.CompileManagedQueuedWorkflowInput(e.Input)
+		if err != nil || compiled.Architecture != runtime.GOARCH || compiled.RequestDigest != b.RequestDigest {
+			return refuse()
+		}
+		req = internal.EphemeralRunnerJobRequest{
+			Mode: internal.EphemeralRunnerJobModeAttachToQueued, OS: "linux", WorkerID: compiled.Spec.WorkerID, TaskID: compiled.Spec.TaskID,
+			Organization: compiled.Spec.Organization, Repository: compiled.Target.Repository, RunnerGroup: compiled.Spec.RunnerGroup,
+			RequirePreflight: true, TimeoutSeconds: compiled.Spec.TimeoutSeconds, RequiredRuntimeCaps: compiled.Spec.RequiredRuntimeCaps,
+			ArtifactPaths: compiled.Spec.ArtifactPaths,
+		}
+		spec = internal.EphemeralRunnerJobSpec{RunnerName: compiled.Spec.RunnerName, RunnerGroup: compiled.Spec.RunnerGroup, Labels: compiled.Spec.Labels}
+	} else {
+		req, err = decodeEphemeralRunnerRequest(e.Input)
+		if err != nil {
+			return refuse()
+		}
+		spec, err = internal.BuildEphemeralRunnerJobSpec(req)
+		if err != nil || req.Mode != internal.EphemeralRunnerJobModeDispatchThenWait || req.DispatchContract != internal.ApprovedDispatchContractV1 {
+			return refuse()
+		}
 	}
 	if b.Contract != "compute.provider-jit-handoff.v1" || b.OperationID == "" || b.TaskID != e.TaskID || b.TaskID != req.TaskID || b.LeaseID != e.LeaseID || b.WorkerID != req.WorkerID || b.RunnerName != spec.RunnerName || !managedHex(b.RequestDigest, 64) || b.CreatedRevision <= 0 || b.CreatedRevision == math.MaxInt64 || !strings.HasPrefix(b.ComponentRef, "provider://workflow-plugin-github/") || !strings.HasPrefix(b.ComponentDigest, "sha256:") || !managedHex(strings.TrimPrefix(b.ComponentDigest, "sha256:"), 64) {
 		return refuse()
