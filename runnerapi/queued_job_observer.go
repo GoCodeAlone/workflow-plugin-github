@@ -111,10 +111,8 @@ func (o *QueuedJobObserver) Verify(ctx context.Context) (QueuedJobObservation, e
 	}
 	work, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cred, err := o.resolve(work, o.binding)
-	if err != nil || cred.binding != o.binding || !strings.EqualFold(cred.organization, o.owner) ||
-		strings.TrimSpace(cred.token) == "" || !time.Now().Before(cred.expires) || work.Err() != nil ||
-		cred.scope == nil || !cred.scope.actionsRead || !slices.Contains(cred.scope.repositoryIDs, o.target.RepositoryID) {
+	cred, err := o.resolveScoped(work)
+	if err != nil {
 		return refuse()
 	}
 	work, expire := context.WithDeadline(work, cred.expires)
@@ -136,19 +134,36 @@ func (o *QueuedJobObserver) Verify(ctx context.Context) (QueuedJobObservation, e
 	return QueuedJobObservation{Target: target, ObservedAt: time.Now()}, nil
 }
 
+func (o *QueuedJobObserver) resolveScoped(ctx context.Context) (InstallationCredential, error) {
+	cred, err := o.resolve(ctx, o.binding)
+	if err != nil || cred.binding != o.binding || !strings.EqualFold(cred.organization, o.owner) ||
+		strings.TrimSpace(cred.token) == "" || !time.Now().Before(cred.expires) || ctx.Err() != nil ||
+		cred.scope == nil || !cred.scope.actionsRead || !slices.Contains(cred.scope.repositoryIDs, o.target.RepositoryID) {
+		return InstallationCredential{}, ErrRunnerObservationRefused
+	}
+	return cred, nil
+}
+
 func (o *QueuedJobObserver) matchesActiveRun(body []byte) bool {
+	run, ok := o.decodeRunIdentity(body)
+	return ok && (run.Status == "queued" || run.Status == "in_progress") && run.Conclusion == ""
+}
+
+// Identity is shared by current queued-demand and historical exact-attempt
+// observations; their state/terminal semantics intentionally differ.
+func (o *QueuedJobObserver) decodeRunIdentity(body []byte) (GitHubWorkflowRun, bool) {
 	fields, err := runnerObservationObject(body, "id", "repository", "head_repository", "workflow_id", "event", "run_attempt", "path", "head_branch", "head_sha", "status", "conclusion")
 	if err != nil {
-		return false
+		return GitHubWorkflowRun{}, false
 	}
 	for _, key := range []string{"repository", "head_repository"} {
 		data, err := runnerObservationObject(fields[key], "id", "full_name", "private", "fork", "owner")
 		if err != nil {
-			return false
+			return GitHubWorkflowRun{}, false
 		}
 		owner, err := runnerObservationObject(data["owner"], "id")
 		if err != nil {
-			return false
+			return GitHubWorkflowRun{}, false
 		}
 		var id, ownerID int64
 		var name string
@@ -158,15 +173,15 @@ func (o *QueuedJobObserver) matchesActiveRun(body []byte) bool {
 			json.Unmarshal(data["full_name"], &name) != nil || !strings.EqualFold(name, o.target.Repository) ||
 			json.Unmarshal(data["private"], &private) != nil || private == nil || !*private ||
 			json.Unmarshal(data["fork"], &fork) != nil || fork == nil || *fork {
-			return false
+			return GitHubWorkflowRun{}, false
 		}
 	}
 	var run GitHubWorkflowRun
-	return json.Unmarshal(body, &run) == nil && run.ID == o.target.RunID &&
+	ok := json.Unmarshal(body, &run) == nil && run.ID == o.target.RunID &&
 		run.WorkflowID == o.target.WorkflowID && run.RunAttempt == o.target.Attempt && run.Event == o.target.Event &&
 		run.HeadSHA == o.target.HeadSHA && run.HeadBranch == strings.TrimPrefix(o.target.Ref, "refs/heads/") &&
-		attemptJobWorkflowPath(run.Path, AttemptJobTarget{WorkflowPath: o.target.WorkflowPath, Ref: o.target.Ref, ApprovedSHA: o.target.HeadSHA}) &&
-		(run.Status == "queued" || run.Status == "in_progress") && run.Conclusion == ""
+		attemptJobWorkflowPath(run.Path, AttemptJobTarget{WorkflowPath: o.target.WorkflowPath, Ref: o.target.Ref, ApprovedSHA: o.target.HeadSHA})
+	return run, ok
 }
 
 func (o *QueuedJobObserver) matchesQueuedJob(body []byte) bool {
