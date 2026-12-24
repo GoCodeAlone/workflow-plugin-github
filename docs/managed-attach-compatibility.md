@@ -55,3 +55,51 @@ Compute retains responsibility for its existing workspace cleanup and runtime
 ownership; the immutable OCI root filesystem and managed attach authority are
 unchanged. Qualify the new signed image and a normal dependency-bearing GitHub
 job before replacing an existing runner.
+
+## Read-only queued demand discovery (runnerapi follow-up)
+
+`runnerapi.NewQueuedDemandDiscovery` accepts the existing verified GitHub App
+installation resolver and a reviewed `QueuedDemandScope` (one private,
+same-account repository, workflow ID/path/ref, and exact self-hosted label
+profile). It discovers the current run/attempt and eligible job without
+dispatching, registering, assigning, or canceling anything. The two authorized
+events remain push and workflow_dispatch. Labels are ASCII case-normalized
+and sorted; the caller's scope is copied.
+
+A scan uses bounded branch/event/active-status inventories, at most twenty
+distinct runs, and one complete page (up to 100) of exact-attempt jobs per
+run. It refuses pagination, truncated counts, duplicate identities,
+unexpected identity/state or partial assignment for a matching queued job.
+It rechecks the exact current run before and after reading its attempt jobs.
+An absent, ambiguous, incomplete, uncertain, unavailable, or rate-limited
+observation returns a typed error and no candidate. Context cancellation
+or deadline expiry also returns no candidate. No unsafe partial result is
+returned if a later read fails. Rate-limit errors describe Actions reads;
+credential resolver refusals remain unavailable.
+
+This is a single-scope snapshot, not an atomic GitHub reservation or an
+assertion that no competing eligible jobs exist across the runner group.
+The host must combine reviewed scopes, independently verify current group
+policy and the exact candidate before admission and again before JIT, retain
+durable deduplication and resolve actual assignment/terminal state. No new
+credential or webhook configuration is required by this API. Existing
+exact-target observers and managed attachment contracts remain compatible.
+
+### Historical attempt observation (runnerapi follow-up)
+
+`NewHistoricalAttemptJobObserver` accepts the same trusted binding and
+durably identified `QueuedJobTarget` without requiring a runner ID. It reads
+the exact historical attempt, one complete page of up to 100 jobs, and the
+same attempt again. It refuses missing, changed, malformed, contradictory
+or partial data. The target job's entire runner/group tuple must be
+zero/empty (unassigned) or coherently present; an unassigned successful or
+running job is refused. A completed unassigned job and a completed assigned
+job remain distinguishable, including when the enclosing workflow failed.
+
+The resulting state and assignment are observations only. A nonnil
+assignment does not prove the caller owns a runner. A nil assignment or
+terminal status does not by itself prove that Compute never executed work,
+authorize cleanup, or settle a bill. The host must compare actual assignment
+against durable operation/lease custody, verify its own absence-of-execution
+conditions and atomically reconcile the exact admission. Existing managed
+attempt observation continues to require its own exact acknowledged runner.
