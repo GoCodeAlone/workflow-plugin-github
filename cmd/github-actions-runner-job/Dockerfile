@@ -48,6 +48,9 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 
 USER runner
 WORKDIR /workspace
+# The entrypoint replaces these sentinels with a fresh private task home and
+# executable temp directory. Explicit operator paths must stay in the mount.
+ENV HOME=/workspace TMPDIR=/workspace TMP=/workspace TEMP=/workspace
 ENV GITHUB_ACTIONS_RUNNER_ARCHIVE=/opt/actions-runner/actions-runner.tar.gz
 ENV GITHUB_ACTIONS_RUNNER_DIR=/workspace/.github-actions-runner
 ENTRYPOINT ["/usr/local/bin/github-actions-runner-job-entrypoint"]

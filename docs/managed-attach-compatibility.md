@@ -29,3 +29,29 @@ control-plane authority and reconciliation support are qualified.
 The approved-dispatch package still requires declared artifact paths for its
 managed local output. Existing inputs, catalog IDs and managed receipt
 format remain supported; the new schema and digest are explicitly versioned.
+
+## Runner-job image workspace environment (after v1.1.0)
+
+The packaged OCI entrypoint uses the existing isolated, writable `/workspace`
+mount for a fresh private home and executable temporary directory per invocation.
+The `/workspace` defaults for `HOME`, `TMPDIR`, `TMP` and `TEMP` are sentinels,
+not reusable directories. Ordinary tools such as Go can use their standard
+home-based dependency/build caches and temporary files without a writable
+root filesystem, an additional host mount or host credential/cache variables.
+The listener still filters its environment; actual GitHub job-defined variables
+remain job configuration.
+
+An explicitly configured `HOME`, `TMPDIR`, `TMP`, `TEMP` or runner directory
+must be an owned absolute directory inside this same workspace, with no symlink
+or traversal component. Default temp aliases use the chosen temporary directory;
+valid explicit aliases are preserved. If a previous image configuration pointed
+one of these writable paths into `/home/runner`, `/tmp` or a host path, remove
+that override or move it under `/workspace`. The existing default runner archive
+location and `/workspace/.github-actions-runner` remain unchanged. Native runner
+invocation outside the packaged entrypoint is unchanged.
+
+No reusable workspace or shared dependency cache is enabled by this change.
+Compute retains responsibility for its existing workspace cleanup and runtime
+ownership; the immutable OCI root filesystem and managed attach authority are
+unchanged. Qualify the new signed image and a normal dependency-bearing GitHub
+job before replacing an existing runner.
