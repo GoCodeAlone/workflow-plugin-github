@@ -1005,6 +1005,7 @@ func TestGitHubActionsRunnerJobImageCarriesCompressedRunnerArchive(t *testing.T)
 		"GITHUB_ACTIONS_RUNNER_ARCHIVE=/opt/actions-runner/actions-runner.tar.gz",
 		"GITHUB_ACTIONS_RUNNER_DIR=/workspace/.github-actions-runner",
 		"WORKDIR /workspace",
+		"ENV HOME=/workspace TMPDIR=/workspace TMP=/workspace TEMP=/workspace",
 		"COPY --chmod=0755 cmd/github-actions-runner-job/entrypoint.sh /usr/local/bin/github-actions-runner-job-entrypoint",
 		`ENTRYPOINT ["/usr/local/bin/github-actions-runner-job-entrypoint"]`,
 	} {
@@ -1020,10 +1021,11 @@ func TestGitHubActionsRunnerJobImageCarriesCompressedRunnerArchive(t *testing.T)
 	entrypointText := string(entrypoint)
 	for _, want := range []string{
 		"${GITHUB_ACTIONS_RUNNER_ARCHIVE:-/opt/actions-runner/actions-runner.tar.gz}",
-		"${GITHUB_ACTIONS_RUNNER_DIR:-/workspace/.github-actions-runner}",
+		"${GITHUB_ACTIONS_RUNNER_DIR:-$workspace/.github-actions-runner}",
 		`[ ! -f "$archive" ]`,
 		"runner archive not found",
-		`mkdir -p "$(dirname "$runner_dir")"`,
+		`prepare_runner_runtime /workspace`,
+		`owned_workspace_directory "$workspace" "$runner_dir"`,
 		`tar --no-same-owner -xzf "$archive" -C "$runner_dir"`,
 		`exec /usr/local/bin/github-actions-runner-job "$@"`,
 	} {

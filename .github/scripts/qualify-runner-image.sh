@@ -12,7 +12,11 @@ readonly arch platform
 [[ -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]] || { echo "Local hosted Docker required" >&2; exit 1; }
 for tool in git go docker timeout python3 sha256sum tar; do command -v "$tool" >/dev/null; done
 : "${RUNNER_TEMP:?RUNNER_TEMP required}"
+runtime_uid=$(id -u)
+runtime_gid=$(id -g)
+[[ "$runtime_uid" =~ ^[1-9][0-9]*$ && "$runtime_gid" =~ ^[0-9]+$ ]] || { echo "non-root native qualification user required" >&2; exit 1; }
 owned=$(mktemp -d "$RUNNER_TEMP/runner-image-ci.XXXXXXXX")
+owned=$(cd -- "$owned" && pwd -P)
 nonce=$(basename "$owned")
 image="workflow-github-runner-ci:$nonce"
 label="workflow.github.image-ci=$nonce"
@@ -31,6 +35,17 @@ bounded() {
   ((remaining > 0)) || { echo "qualification deadline exhausted" >&2; return 124; }
   ((limit <= remaining)) || limit=$remaining
   timeout --signal=TERM --kill-after=5s "$limit" "$@"
+}
+
+# Actual Go dependency downloads create read-only module directories. Restore
+# only the invocation-owned bind directories after all containers are gone.
+restore_workspace_permissions() {
+  local workspace
+  for workspace in "$owned/spec-workspace" "$owned/go-workspace"; do
+    [[ -e "$workspace" ]] || continue
+    [[ -d "$workspace" && ! -L "$workspace" && -O "$workspace" ]] || return 1
+    find "$workspace" -xdev -type d -uid "$runtime_uid" -exec chmod u+rwx {} + || return 1
+  done
 }
 
 cleanup() {
@@ -73,7 +88,7 @@ cleanup() {
     echo "owned cleanup uncertain; retained $owned and label $label" >&2
     ((status != 0)) || status=1
   else
-    if rm -rf -- "$owned" && [[ ! -e "$owned" ]]; then
+    if restore_workspace_permissions && rm -rf -- "$owned" && [[ ! -e "$owned" ]]; then
       echo "owned containers, tagged image and temporary files removed; builder cache/base layers are not pruned"
     else
       echo "owned file cleanup failed: $owned" >&2
@@ -105,7 +120,7 @@ source_tree=$(git rev-parse 'HEAD^{tree}')
 bounded 15 git archive --format=tar --output="$owned/source.tar" "$source_commit"
 bounded 15 tar -xf "$owned/source.tar" -C "$owned/build-source"
 dockerfile="$owned/build-source/cmd/github-actions-runner-job/Dockerfile"
-[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == 72ab7e71c4c892b0bca90a3a37dadd6227c1930991550362aa66889ecc9ab217 ]]
+[[ "$(sha256sum "$dockerfile" | cut -d' ' -f1)" == 9875792a73bb0b742c40f38f2cd67c2ea0f3c0858cb661d08590e43ac58c6a38 ]]
 compiler=$(bounded 10 go env GOVERSION)
 # Match setup-go's preferred toolchain; the go directive remains the consumer minimum.
 expected_compiler=$(awk '
@@ -136,14 +151,59 @@ image_id=$(cat "$owned/image.id")
 [[ "$(bounded 15 docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$image_id")" == "$platform runner" ]]
 printf 'local_image_id=%s\n' "$image_id"
 bounded 15 docker image inspect --format 'rootfs_layers={{json .RootFS.Layers}}' "$image_id"
+# Use the real Compute sandbox shape: no shared home/cache mounts, a
+# private workspace bound to the invoking UID/GID and a noexec /tmp.
+spec_workspace="$owned/spec-workspace"
+go_workspace="$owned/go-workspace"
+mkdir -m 0700 "$spec_workspace" "$go_workspace"
 common=(--label "$label" --network none --read-only --cap-drop ALL
   --security-opt no-new-privileges --cpus 2 --memory 3g --memory-swap 3g --pids-limit 128
-  --tmpfs "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"
-  --tmpfs "/workspace:rw,exec,nosuid,nodev,size=2g,mode=1777")
+  --user "$runtime_uid:$runtime_gid" --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=64m")
 check_runtime() {
-  local cid=$1
-  [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
-  [[ "$(bounded 15 docker container inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}}' "$cid")" == "true none false" ]]
+  local cid=$1 workspace=$2 mounts tmpfs
+  [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ "$(bounded 15 docker container inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}}' "$cid")" == "true none false" ]] || return 1
+  [[ "$(bounded 15 docker container inspect --format '{{.Config.User}}' "$cid")" == "$runtime_uid:$runtime_gid" ]] || return 1
+  mounts=$(bounded 15 docker container inspect --format '{{json .Mounts}}' "$cid") || return 1
+  tmpfs=$(bounded 15 docker container inspect --format '{{json .HostConfig.Tmpfs}}' "$cid") || return 1
+  MOUNTS="$mounts" TMPFS="$tmpfs" python3 - "$workspace" <<'PY' || return 1
+import json,os,sys
+mounts=json.loads(os.environ["MOUNTS"])
+binds=[m for m in mounts if m.get("Type")=="bind"]
+if len(binds)!=1 or binds[0].get("Source")!=sys.argv[1] or binds[0].get("Destination")!="/workspace" or binds[0].get("RW") is not True:
+    raise SystemExit("unexpected workspace bind")
+if any(m.get("Type")!="bind" and (m.get("Type")!="tmpfs" or m.get("Destination")!="/tmp") for m in mounts):
+    raise SystemExit("unexpected additional mount")
+tmpfs=json.loads(os.environ["TMPFS"])
+if set(tmpfs)!={"/tmp"} or sorted(tmpfs["/tmp"].split(","))!=sorted(["rw","noexec","nosuid","nodev","size=64m"]):
+    raise SystemExit("unexpected tmpfs policy")
+PY
+}
+check_workspace() {
+  local workspace=$1 size
+  python3 - "$workspace" "$runtime_uid" "$runtime_gid" <<'PY' || return 1
+from pathlib import Path
+import stat,sys
+workspace=Path(sys.argv[1])
+uid,gid=map(int,sys.argv[2:])
+homes=list(workspace.glob(".runner-home.*"))
+if len(homes)!=1:
+    raise SystemExit("expected exactly one fresh private home")
+for path in (workspace,homes[0],homes[0]/"tmp"):
+    info=path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode)!=0o700 or (info.st_uid,info.st_gid)!=(uid,gid):
+        raise SystemExit("invalid owned private workspace directory")
+# The signed runner archive includes a ./ directory with mode 0755; the
+# enclosing workspace, not the archive directory, is the private boundary.
+runner=(workspace/".github-actions-runner").lstat()
+if not stat.S_ISDIR(runner.st_mode) or (runner.st_uid,runner.st_gid)!=(uid,gid):
+    raise SystemExit("invalid owned runner directory")
+print("fresh private task home, executable temp and runner directory verified")
+PY
+  # The previous tmpfs provided a 2 GiB scratch budget. Keep that limit as
+  # an explicit receipt check for these bounded, synthetic bind fixtures.
+  size=$(du -sk "$workspace" | awk '{print $1}') || return 1
+  [[ "$size" =~ ^[0-9]+$ && "$size" -le 2097152 ]]
 }
 check_finished() {
   [[ "$(bounded 15 docker container inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$1")" == "exited 0 false" ]]
@@ -154,11 +214,12 @@ SPEC
 # Real packaged entrypoint extracts its archive and invokes --spec; this path
 # returns deterministic metadata before any provider or GitHub request.
 create_pending=1
-spec_id=$(bounded 30 docker create -i --name "$nonce-spec" "${common[@]}" "$image_id" --spec)
-check_runtime "$spec_id"
+spec_id=$(bounded 30 docker create -i --name "$nonce-spec" "${common[@]}" --mount "type=bind,src=$spec_workspace,dst=/workspace" "$image_id" --spec)
+check_runtime "$spec_id" "$spec_workspace"
 create_pending=0
 bounded 120 docker start --attach --interactive "$spec_id" <"$owned/spec-input.json" >"$owned/spec-output.json"
 check_finished "$spec_id"
+check_workspace "$spec_workspace"
 python3 - "$owned/spec-output.json" <<'PY'
 import json,sys
 with open(sys.argv[1]) as stream:
@@ -169,6 +230,21 @@ expected={"runner_name":name,"runner_group":"ci-fixture",
 if result != expected:
     raise SystemExit("packaged spec did not match the synthetic request")
 print("packaged entrypoint --spec passed; no runner registered")
+PY
+# Offline real module download fixture: no network, no host Go cache.
+python3 - "$go_workspace" <<'PY'
+from pathlib import Path
+import zipfile,sys
+module="example.invalid/image-dep"
+version="v1.0.0"
+proxy=Path(sys.argv[1])/"proxy"/module/"@v"
+proxy.mkdir(parents=True)
+mod=f"module {module}\n\ngo 1.26.0\n"
+(proxy/(version+".mod")).write_text(mod)
+(proxy/(version+".info")).write_text('{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}')
+with zipfile.ZipFile(proxy/(version+".zip"),"w") as archive:
+    archive.writestr(f"{module}@{version}/go.mod",mod)
+    archive.writestr(f"{module}@{version}/dep.go","package dep\nfunc Value() int { return 6 }\n")
 PY
 cat >"$owned/probe.sh" <<'PROBE'
 set -euo pipefail
@@ -181,14 +257,22 @@ test "$(go version)" = "go version go1.27.4 $2"
 printf 'image_platform=%s sdk=%s\n' "$2" "$(go version)"
 test "$(sha256sum /usr/local/bin/github-actions-runner-job | cut -d' ' -f1)" = "$1"
 if (: >/ci-readonly-check) 2>/dev/null; then echo "root write unexpectedly succeeded" >&2; exit 1; fi
-export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
-export GOMAXPROCS=1 GOMEMLIMIT=256MiB GOCACHE=/tmp/go-cache GOMODCACHE=/tmp/go-modcache GOTMPDIR=/tmp/go-tmp
-mkdir -p "$GOCACHE" "$GOMODCACHE" "$GOTMPDIR" /workspace/probe
+# Reuse the shipped entrypoint setup for the separate native Go process;
+# sourcing it does not invoke the runner or create a JIT registration.
+source /usr/local/bin/github-actions-runner-job-entrypoint
+prepare_runner_runtime /workspace
+[[ "$HOME" == /workspace/.runner-home.* && "$TMPDIR" == "$HOME/tmp" && "$TMP" == "$TMPDIR" && "$TEMP" == "$TMPDIR" ]]
+[[ -z "${GOCACHE+x}${GOMODCACHE+x}${GOPATH+x}${GOTMPDIR+x}" ]]
+export GOENV=off GOAUTH=off GOWORK=off GOTOOLCHAIN=local GOPROXY=file:///workspace/proxy GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
+export GOMAXPROCS=1 GOMEMLIMIT=256MiB
+[[ "$(go env GOCACHE)" == "$HOME/.cache/go-build" && "$(go env GOMODCACHE)" == "$HOME/go/pkg/mod" && "$(go env GOPATH)" == "$HOME/go" && -z "$(go env GOTMPDIR)" ]]
+mkdir -p /workspace/probe
 cd /workspace/probe
-printf 'module example.invalid/imageprobe\n\ngo 1.26.0\n' >go.mod
-printf 'package imageprobe\nfunc Sum() int { return 1+2+3 }\n' >sum.go
+printf 'module example.invalid/imageprobe\n\ngo 1.26.0\n\nrequire example.invalid/image-dep v1.0.0\n' >go.mod
+printf 'package imageprobe\nimport dep "example.invalid/image-dep"\nfunc Sum() int { return dep.Value() }\n' >sum.go
 printf 'package imageprobe\nimport "testing"\nfunc TestSum(t *testing.T) { if Sum()!=6 { t.Fatal("sum mismatch") } }\n' >sum_test.go
-go test -p=1 -count=1 ./...
+go test -p=1 -count=1 -mod=mod ./...
+test -f "$(go env GOMODCACHE)/example.invalid/image-dep@v1.0.0/dep.go"
 printf 'package imageprobe\nfunc Sum() int { return missingValue }\n' >sum.go
 if go build -p=1 ./... >/tmp/ordinary-build-failure.log 2>&1; then
   echo "ordinary invalid build unexpectedly succeeded" >&2; exit 1
@@ -197,10 +281,11 @@ grep -q 'undefined: missingValue' /tmp/ordinary-build-failure.log
 printf 'image Go version, source binary, non-root/read-only and success/failure probes passed; uid=%s\n' "$(id -u)"
 PROBE
 create_pending=1
-probe_id=$(bounded 30 docker create -i --name "$nonce-go" "${common[@]}" \
+probe_id=$(bounded 30 docker create -i --name "$nonce-go" "${common[@]}" --mount "type=bind,src=$go_workspace,dst=/workspace" \
   --entrypoint /bin/bash "$image_id" -s -- "$binary_sha" "$platform")
-check_runtime "$probe_id"
+check_runtime "$probe_id" "$go_workspace"
 create_pending=0
 bounded 180 docker start --attach --interactive "$probe_id" <"$owned/probe.sh"
 check_finished "$probe_id"
+check_workspace "$go_workspace"
 echo "image qualification body passed; owned cleanup must still succeed"

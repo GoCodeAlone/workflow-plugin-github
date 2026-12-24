@@ -2,8 +2,10 @@ package githubplugin_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -145,6 +147,17 @@ func TestRunnerImageNativePlatformWiring(t *testing.T) {
 		"--security-opt no-new-privileges --cpus 2 --memory 3g --memory-swap 3g --pids-limit 128",
 		"deadline=$((SECONDS + 1200))",
 		"cleanup_deadline=$((deadline + 180))",
+		`--user "$runtime_uid:$runtime_gid" --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=64m"`,
+		`--mount "type=bind,src=$spec_workspace,dst=/workspace"`,
+		`--mount "type=bind,src=$go_workspace,dst=/workspace"`,
+		`check_workspace "$spec_workspace"`,
+		`check_workspace "$go_workspace"`,
+		`source /usr/local/bin/github-actions-runner-job-entrypoint`,
+		`prepare_runner_runtime /workspace`,
+		`GOPROXY=file:///workspace/proxy`,
+		`go test -p=1 -count=1 -mod=mod ./...`,
+		`undefined: missingValue`,
+		`restore_workspace_permissions && rm -rf -- "$owned"`,
 	} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("native qualification contract missing %q", want)
@@ -191,5 +204,122 @@ func TestRunnerImageARM64PullRequestJob(t *testing.T) {
 		if strings.Contains(job, forbidden) {
 			t.Errorf("arm64 qualification must not include %q", forbidden)
 		}
+	}
+}
+
+func TestRunnerImageOwnedWorkspaceMountGate(t *testing.T) {
+	gate := runnerImageArchitectureSection(t, "check_runtime() {", "check_workspace() {")
+	const bind = `[{"Type":"bind","Source":"/owned/spec","Destination":"/workspace","RW":true}]`
+	for _, tc := range []struct {
+		name, mounts, user, flags, tmpfs string
+		accepted                         bool
+	}{
+		{"correct", bind, "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, true},
+		{"tmpfs_manifest", strings.TrimSuffix(bind, "]") + `,{"Type":"tmpfs","Destination":"/tmp"}]`, "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, true},
+		{"wrong_bind", strings.Replace(bind, "/owned/spec", "/foreign", 1), "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"other_host_mount", strings.TrimSuffix(bind, "]") + `,{"Type":"bind","Source":"/foreign","Destination":"/home/runner","RW":true}]`, "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"other_volume", strings.TrimSuffix(bind, "]") + `,{"Type":"volume","Destination":"/cache"}]`, "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"readonly_bind", strings.Replace(bind, "true", "false", 1), "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"wrong_user", bind, "0:0", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"writable_root", bind, "1001:1001", "false none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m"}`, false},
+		{"executable_tmpfs", bind, "1001:1001", "true none false", `{"/tmp":"rw,exec,nosuid,nodev,size=64m"}`, false},
+		{"extra_tmpfs", bind, "1001:1001", "true none false", `{"/tmp":"rw,noexec,nosuid,nodev,size=64m","/extra":"rw"}`, false},
+		{"reordered_tmpfs", bind, "1001:1001", "true none false", `{"/tmp":"size=64m,nodev,nosuid,noexec,rw"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const stub = `runtime_uid=1001
+runtime_gid=1001
+bounded() { shift; "$@"; }
+docker() {
+  case "$4" in
+    *ReadonlyRootfs*) printf '%s' "$FIXTURE_FLAGS" ;;
+    *Config.User*) printf '%s' "$FIXTURE_USER" ;;
+    *json\ .Mounts*) printf '%s' "$FIXTURE_MOUNTS" ;;
+    *HostConfig.Tmpfs*) printf '%s' "$FIXTURE_TMPFS" ;;
+    *) return 94 ;;
+  esac
+}
+`
+			out, err := runnerImageArchitectureShell(t, stub+gate+"\ncheck_runtime "+strings.Repeat("a", 64)+" /owned/spec", []string{"FIXTURE_FLAGS=" + tc.flags, "FIXTURE_USER=" + tc.user, "FIXTURE_MOUNTS=" + tc.mounts, "FIXTURE_TMPFS=" + tc.tmpfs})
+			if (err == nil) != tc.accepted {
+				t.Fatalf("runtime gate accepted=%v want %v: %v %s", err == nil, tc.accepted, err, out)
+			}
+		})
+	}
+}
+
+func TestRunnerImageOwnedWorkspaceReceiptAndCleanup(t *testing.T) {
+	gate := runnerImageArchitectureSection(t, "check_workspace() {", "check_finished() {")
+	cleanup := runnerImageArchitectureSection(t, "restore_workspace_permissions() {", "cleanup() {")
+	for _, mode := range []string{"owned", "missing_home", "duplicate_home", "symlink_home", "nonprivate_home", "unclean_module_cache"} {
+		t.Run(mode, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("qualifier runs on Linux with Bash")
+			}
+			owned := t.TempDir()
+			workspace := filepath.Join(owned, "go-workspace")
+			home := filepath.Join(workspace, ".runner-home.fixture1")
+			if err := os.Mkdir(workspace, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(workspace, ".github-actions-runner"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "missing_home":
+			case "symlink_home":
+				if err := os.Symlink(t.TempDir(), home); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.MkdirAll(filepath.Join(home, "tmp"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "duplicate_home" {
+					if err := os.Mkdir(filepath.Join(workspace, ".runner-home.fixture2"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "nonprivate_home" {
+					if err := os.Chmod(home, 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			env := []string{"owned=" + owned, fmt.Sprintf("runtime_uid=%d", os.Getuid()), fmt.Sprintf("runtime_gid=%d", os.Getgid())}
+			out, err := runnerImageArchitectureShell(t, gate+"\ncheck_workspace \"$owned/go-workspace\"", env)
+			accepted := mode == "owned" || mode == "unclean_module_cache"
+			if (err == nil) != accepted {
+				t.Fatalf("workspace receipt accepted=%v want %v: %v %s", err == nil, accepted, err, out)
+			}
+			if mode == "unclean_module_cache" {
+				moduleDir := filepath.Join(home, "go/pkg/mod/example.invalid/dependency@v1.0.0")
+				if err := os.MkdirAll(moduleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(moduleDir, 0500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(moduleDir, 0700) })
+				outside := t.TempDir()
+				if err := os.Chmod(outside, 0500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(outside, 0700) })
+				if err := os.Symlink(outside, filepath.Join(workspace, "outside-link")); err != nil {
+					t.Fatal(err)
+				}
+				out, err := runnerImageArchitectureShell(t, cleanup+"\nrestore_workspace_permissions", env)
+				if err != nil {
+					t.Fatalf("restore owned module cache: %v %s", err, out)
+				}
+				for path, want := range map[string]os.FileMode{moduleDir: 0700, outside: 0500} {
+					info, err := os.Stat(path)
+					if err != nil || info.Mode().Perm() != want {
+						t.Fatalf("%s mode changed unexpectedly: %v %v", path, info, err)
+					}
+				}
+			}
+		})
 	}
 }
