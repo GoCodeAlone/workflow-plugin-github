@@ -26,8 +26,8 @@ var (
 	ErrQueuedDemandRateLimited = errors.New("queued demand observation rate limited")
 )
 
-// A scan is limited to four complete filtered run inventories (two events,
-// two active statuses), at most twenty distinct active runs and one complete
+// A scan is limited to four exact filtered run inventories (or five census
+// status inventories), at most twenty distinct active runs and one complete
 // exact-attempt jobs inventory per run. Partial pages are never traversed.
 const maxQueuedDiscoveryRuns = 20
 
@@ -75,6 +75,45 @@ func NewQueuedDemandDiscovery(binding InstallationBinding, scope QueuedDemandSco
 // A successful observation is not an atomic GitHub snapshot, reservation,
 // authorization to register a runner, or evidence of actual job assignment.
 func (d *QueuedDemandDiscovery) Discover(ctx context.Context) (QueuedJobObservation, error) {
+	return d.discover(ctx, nil)
+}
+
+// VerifySingleCompatible performs a conservative census of one reviewed workflow
+// before committing the already-discovered managed demand. It counts every
+// currently queued unassigned job whose labels are a subset of the *actual*
+// compiled registration inventory, including the registration-only runner name.
+// Only the exact compiled job may be returned. Unknown, partial or competing
+// evidence refuses admission. This is not a reservation or a group-policy check;
+// the caller must separately verify an exclusive approved group/workflow scope
+// and actual assignment.
+func (d *QueuedDemandDiscovery) VerifySingleCompatible(ctx context.Context, rawManagedInput []byte) (QueuedJobObservation, error) {
+	if d == nil {
+		return QueuedJobObservation{}, ErrQueuedDemandUncertain
+	}
+	compiled, err := CompileManagedQueuedWorkflowInput(rawManagedInput)
+	if err != nil {
+		return QueuedJobObservation{}, ErrQueuedDemandUncertain
+	}
+	want := compiled.Target
+	w := d.scope.Workflow
+	if !strings.EqualFold(want.Repository, d.scope.Repository) || want.RepositoryID != d.scope.RepositoryID ||
+		want.WorkflowID != w.WorkflowID || want.WorkflowPath != w.Path || want.Ref != w.Ref ||
+		!exactRunnerObservationLabels(want.Labels, d.scope.Labels) {
+		return QueuedJobObservation{}, ErrQueuedDemandUncertain
+	}
+	observed, err := d.discover(ctx, compiled.Spec.Labels)
+	if err != nil {
+		return QueuedJobObservation{}, err
+	}
+	got := observed.Target
+	if got.RunID != want.RunID || got.Attempt != want.Attempt || got.JobID != want.JobID ||
+		got.HeadSHA != want.HeadSHA || got.Event != want.Event {
+		return QueuedJobObservation{}, ErrQueuedDemandUncertain
+	}
+	return observed, nil
+}
+
+func (d *QueuedDemandDiscovery) discover(ctx context.Context, registeredLabels []string) (QueuedJobObservation, error) {
 	if d == nil || d.client == nil || d.resolve == nil || ctx == nil {
 		return QueuedJobObservation{}, ErrQueuedDemandUncertain
 	}
@@ -95,7 +134,7 @@ func (d *QueuedDemandDiscovery) Discover(ctx context.Context) (QueuedJobObservat
 	work, expire := context.WithDeadline(work, cred.expires)
 	defer expire()
 	base := fmt.Sprintf("%s/repos/%s/%s/actions", defaultGitHubAPIBaseURL, url.PathEscape(d.owner), url.PathEscape(d.repo))
-	targets, err := d.activeRuns(work, base, cred.token)
+	targets, err := d.activeRuns(work, base, cred.token, registeredLabels != nil)
 	if err != nil {
 		return QueuedJobObservation{}, err
 	}
@@ -103,7 +142,7 @@ func (d *QueuedDemandDiscovery) Discover(ctx context.Context) (QueuedJobObservat
 	count := 0
 	seenJobs := map[int64]bool{}
 	for _, target := range targets {
-		observation, n, err := d.scanAttempt(work, base, cred.token, target, seenJobs)
+		observation, n, err := d.scanAttempt(work, base, cred.token, target, seenJobs, registeredLabels)
 		if err != nil {
 			return QueuedJobObservation{}, err
 		}
@@ -122,6 +161,9 @@ func (d *QueuedDemandDiscovery) Discover(ctx context.Context) (QueuedJobObservat
 	case 0:
 		return QueuedJobObservation{}, ErrQueuedDemandAbsent
 	case 1:
+		if result.ObservedAt.IsZero() {
+			return QueuedJobObservation{}, ErrQueuedDemandAbsent
+		}
 		return result, nil
 	default:
 		return QueuedJobObservation{}, ErrQueuedDemandAmbiguous
@@ -131,12 +173,25 @@ func (d *QueuedDemandDiscovery) Discover(ctx context.Context) (QueuedJobObservat
 // A fixed endpoint and known query filters avoid untrusted pagination URLs and
 // unbounded history scans. A duplicate run across pages/statuses is a moving
 // inventory, not proof of completeness.
-func (d *QueuedDemandDiscovery) activeRuns(ctx context.Context, base, token string) ([]QueuedJobTarget, error) {
+func (d *QueuedDemandDiscovery) activeRuns(ctx context.Context, base, token string, census bool) ([]QueuedJobTarget, error) {
 	var targets []QueuedJobTarget
 	seen := map[int64]bool{}
-	for _, event := range []string{"push", "workflow_dispatch"} {
-		for _, status := range []string{"queued", "in_progress"} {
-			q := url.Values{"branch": {strings.TrimPrefix(d.scope.Workflow.Ref, "refs/heads/")}, "status": {status}, "event": {event}, "per_page": {strconv.Itoa(maxQueuedDiscoveryRuns)}}
+	events := []string{"push", "workflow_dispatch"}
+	statuses := []string{"queued", "in_progress"}
+	if census {
+		// Never hide competing runs behind the desired branch/event filters.
+		// Other nonterminal states cannot establish present eligibility and
+		// are refused if present, rather than silently omitted.
+		events = []string{""}
+		statuses = append(statuses, "requested", "waiting", "pending")
+	}
+	for _, event := range events {
+		for _, status := range statuses {
+			q := url.Values{"status": {status}, "per_page": {strconv.Itoa(maxQueuedDiscoveryRuns)}}
+			if !census {
+				q.Set("branch", strings.TrimPrefix(d.scope.Workflow.Ref, "refs/heads/"))
+				q.Set("event", event)
+			}
 			endpoint := fmt.Sprintf("%s/workflows/%d/runs?%s", base, d.scope.Workflow.WorkflowID, q.Encode())
 			raw, err := readStrictGitHubObservation(ctx, d.client, endpoint, token)
 			if err != nil {
@@ -146,18 +201,21 @@ func (d *QueuedDemandDiscovery) activeRuns(ctx context.Context, base, token stri
 			if err != nil {
 				return nil, err
 			}
+			if census && status != "queued" && status != "in_progress" && len(runs) > 0 {
+				return nil, ErrQueuedDemandUncertain
+			}
 			if len(targets)+len(runs) > maxQueuedDiscoveryRuns {
 				return nil, ErrQueuedDemandIncomplete
 			}
 			for _, run := range runs {
 				var identity GitHubWorkflowRun
 				if json.Unmarshal(run, &identity) != nil || identity.ID <= 0 || identity.RunAttempt <= 0 ||
-					identity.Event != event || identity.Status != status || identity.Conclusion != "" ||
+					(!census && identity.Event != event) || (census && identity.Event != "push" && identity.Event != "workflow_dispatch") || identity.Status != status || identity.Conclusion != "" ||
 					!isFullGitSHA(identity.HeadSHA) || identity.HeadSHA != strings.ToLower(identity.HeadSHA) || seen[identity.ID] {
 					return nil, ErrQueuedDemandUncertain
 				}
 				target := QueuedJobTarget{Repository: d.scope.Repository, RepositoryID: d.scope.RepositoryID, WorkflowID: d.scope.Workflow.WorkflowID,
-					WorkflowPath: d.scope.Workflow.Path, Ref: d.scope.Workflow.Ref, Event: event, HeadSHA: identity.HeadSHA, RunID: identity.ID, Attempt: identity.RunAttempt, Labels: d.scope.Labels}
+					WorkflowPath: d.scope.Workflow.Path, Ref: d.scope.Workflow.Ref, Event: identity.Event, HeadSHA: identity.HeadSHA, RunID: identity.ID, Attempt: identity.RunAttempt, Labels: d.scope.Labels}
 				observer := QueuedJobObserver{binding: d.binding, target: target}
 				if !observer.matchesActiveRun(run) {
 					return nil, ErrQueuedDemandUncertain
@@ -170,7 +228,7 @@ func (d *QueuedDemandDiscovery) activeRuns(ctx context.Context, base, token stri
 	return targets, nil
 }
 
-func (d *QueuedDemandDiscovery) scanAttempt(ctx context.Context, base, token string, target QueuedJobTarget, seenJobs map[int64]bool) (QueuedJobObservation, int, error) {
+func (d *QueuedDemandDiscovery) scanAttempt(ctx context.Context, base, token string, target QueuedJobTarget, seenJobs map[int64]bool, registeredLabels []string) (QueuedJobObservation, int, error) {
 	endpoint := fmt.Sprintf("%s/runs/%d", base, target.RunID)
 	observer := QueuedJobObserver{binding: d.binding, target: target}
 	verifyRun := func() error {
@@ -201,20 +259,62 @@ func (d *QueuedDemandDiscovery) scanAttempt(ctx context.Context, base, token str
 			return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
 		}
 		seenJobs[job.ID] = true
-		// A contradictory partial assignment for a candidate is unknown, not
-		// evidence that another otherwise matching job is the only candidate.
-		if job.Status == "queued" && exactRunnerObservationLabels(target.Labels, job.Labels) && !knownQueuedJobAssignment(job) {
-			return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
+		// In census mode any queued job that can match the actual registration
+		// inventory competes with the requested exact profile. The strict job
+		// decoder has already rejected missing/empty/duplicate labels.
+		exact := exactRunnerObservationLabels(target.Labels, job.Labels)
+		compatible := exact
+		if registeredLabels != nil {
+			// ASCII folding cannot prove that other characters are disjoint
+			// from GitHub's case-insensitive scheduler. Check all labels first,
+			// even when an earlier label is clearly incompatible.
+			if job.Status != "completed" {
+				for _, label := range job.Labels {
+					for i := 0; i < len(label); i++ {
+						if label[i] < 0x20 || label[i] > 0x7e {
+							return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
+						}
+					}
+				}
+			}
+			compatible = true
+			for _, label := range job.Labels {
+				if !slices.ContainsFunc(registeredLabels, func(registered string) bool {
+					return runnerObservationLabelKey(registered) == runnerObservationLabelKey(label)
+				}) {
+					compatible = false
+					break
+				}
+			}
 		}
-		if isQueuedUnassignedJob(job, target.Labels) {
+		if compatible {
+			if job.Status == "queued" && !knownQueuedJobAssignment(job) {
+				return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
+			}
+			if registeredLabels != nil {
+				// A compatible job in an intermediate state may imminently
+				// become queued. Refuse an unsupported or contradictory snapshot.
+				switch job.Status {
+				case "requested", "waiting", "pending":
+					return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
+				case "in_progress", "completed":
+					if !knownQueuedJobAssignment(job) || ((job.Status == "in_progress" || job.Conclusion == "success") && job.RunnerID == 0) {
+						return QueuedJobObservation{}, 0, ErrQueuedDemandUncertain
+					}
+				}
+			}
+		}
+		if compatible && isQueuedUnassignedJob(job, job.Labels) {
 			count++
-			target.JobID = job.ID
+			if exact {
+				target.JobID = job.ID
+			}
 		}
 	}
 	if err := verifyRun(); err != nil {
 		return QueuedJobObservation{}, 0, err
 	}
-	if count != 1 {
+	if count != 1 || target.JobID == 0 {
 		return QueuedJobObservation{}, count, nil
 	}
 	target.Labels = slices.Clone(target.Labels)
