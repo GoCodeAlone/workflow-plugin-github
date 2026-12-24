@@ -34,6 +34,13 @@ type InstallationCredential struct {
 	organization string
 	token        string
 	expires      time.Time
+	scope        *installationCredentialScope
+}
+
+// Scope is populated only by the approved resolver after verifying GitHub's exact selected repository and permission receipt.
+type installationCredentialScope struct {
+	repositoryIDs []int64
+	actionsRead   bool
 }
 
 func NewInstallationCredential(

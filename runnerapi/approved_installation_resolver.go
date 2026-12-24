@@ -103,7 +103,12 @@ func NewApprovedInstallationResolver(binding InstallationBinding, organization s
 		if !maps.Equal(result.Permissions, perms) {
 			return refuse()
 		}
-		return NewInstallationCredential(binding, org, result.Token, result.ExpiresAt)
+		credential, err := NewInstallationCredential(binding, org, result.Token, result.ExpiresAt)
+		if err != nil {
+			return refuse()
+		}
+		credential.scope = &installationCredentialScope{repositoryIDs: slices.Clone(returned), actionsRead: perms["actions"] == "read" || perms["actions"] == "write"}
+		return credential, nil
 	}, nil
 }
 

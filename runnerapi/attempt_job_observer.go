@@ -240,6 +240,10 @@ func attemptJobState(status, conclusion string) bool {
 func (o *AttemptJobObserver) read(
 	ctx context.Context, endpoint, token string,
 ) ([]byte, error) {
+	return readAttemptJobObservation(ctx, o.client, endpoint, token)
+}
+
+func readAttemptJobObservation(ctx context.Context, client *http.Client, endpoint, token string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, ErrRunnerObservationRefused
@@ -247,7 +251,7 @@ func (o *AttemptJobObserver) read(
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
-	resp, err := o.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil || resp == nil || resp.Body == nil {
 		return nil, ErrRunnerObservationRefused
 	}
