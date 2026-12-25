@@ -21,10 +21,10 @@ github.com/GoCodeAlone/modular/modules/jsonschema v1.19.1 h1:s7l+YPmjHTtEA7tp03l
 github.com/GoCodeAlone/modular/modules/jsonschema v1.19.1/go.mod h1:MhxGMKpThQPXCJTAuF5mkSoSOZZ7OcxohwCvgptanw0=
 github.com/GoCodeAlone/modular/modules/reverseproxy/v2 v2.12.1 h1:VGIk+0cDuSUGgbf/dQDmOOZzPd8YNtRrs0dHYkVhYo4=
 github.com/GoCodeAlone/modular/modules/reverseproxy/v2 v2.12.1/go.mod h1:ARFgyhvPsHveAUmgHhy7wGCFdwo5uFDxVwbaatd3VVU=
-github.com/GoCodeAlone/workflow v0.93.1 h1:/2ggM1G+6mRCX5NtQXYdQMOUG0uWio2wMKgONYaYk3M=
-github.com/GoCodeAlone/workflow v0.93.1/go.mod h1:ncHrBriSCkaAziwxeYRf/ooqbCoT0vdB8tD0LXYMYwo=
-github.com/GoCodeAlone/workflow-plugin-compute-core v0.9.3 h1:qGI9ObU6Zl5vkrKguEcdaNpHWxikqSouS+4RfdQIIng=
-github.com/GoCodeAlone/workflow-plugin-compute-core v0.9.3/go.mod h1:ASj+tShF8OnWRhqB17J95/MYuvEfSCiFSLP/hMeh/s4=
+github.com/GoCodeAlone/workflow v0.95.1 h1:n2p+qGg/yT1DF9HuwEzNIWGg4en3UvFF2vtRz3OPUIc=
+github.com/GoCodeAlone/workflow v0.95.1/go.mod h1:ncHrBriSCkaAziwxeYRf/ooqbCoT0vdB8tD0LXYMYwo=
+github.com/GoCodeAlone/workflow-plugin-compute-core v0.9.4 h1:3RusSYhGymn1AqNcd8XMd3lDUwUlRm5WF7TvRopWnLE=
+github.com/GoCodeAlone/workflow-plugin-compute-core v0.9.4/go.mod h1:56ljoyrcCQJCasGKgqRmpJj/1dS9tsKPxqvmKwv/dgs=
 github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0 h1:mWvAuTN8uo10+93QfdwlTzk0LykbtKxSEzyc/BqQZAQ=
 github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0/go.mod h1:l2oNIgiSlZxf6UJCTS9uQsA6EG2zdzEgJj/acxg8Sbs=
 github.com/GoCodeAlone/yaegi v0.17.2 h1:WK6Y6e0t1a6U7r+S2dN3CGWW1PizYD3zO0zneToZPxM=

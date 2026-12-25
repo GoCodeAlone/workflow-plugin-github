@@ -17,10 +17,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Install wfctl v0.93.1
+      - name: Install wfctl v0.95.1
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
-          WFCTL_VERSION: v0.93.1
+          WFCTL_VERSION: v0.95.1
         run: |
           set -euo pipefail
           runner_arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
@@ -52,29 +52,68 @@ jobs:
         env:
           GORELEASER_RENDER_DIR: .goreleaser-rendered-${{ github.run_id }}-${{ github.run_attempt }}
         run: rm -rf "${GORELEASER_RENDER_DIR}"
-      # workflow#765: runtime truth-check via plugin verify-capabilities.
-      - name: Verify capabilities (runtime truth-check)
-        run: |
-          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-github")))] | .[0].path // ""' \
-            dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH binary in dist/artifacts.json; skipping verify-capabilities"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
-          fi
-          wfctl plugin verify-capabilities --binary "$BIN" .
       - name: Verify shipped plugin.json carries tag (post-build)
         run: |
           set -euo pipefail
-          archive=dist/workflow-plugin-github-linux-amd64.tar.gz
+          test "$(uname -s)" = Linux
+          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          case "$RUNNER_ARCH" in
+            amd64) archive=dist/workflow-plugin-github-linux-amd64.tar.gz ;;
+            arm64) archive=dist/workflow-plugin-github-linux-arm64.tar.gz ;;
+            *) exit 1 ;;
+          esac
+          test -d dist
+          test ! -L dist
           test -f "${archive}"
+          test ! -L "${archive}"
+          test "$(realpath -e -- "${archive}")" = "$(pwd -P)/${archive}"
+          GOWORK=off go run ./.github/scripts/verify-release-archive.go linux "${archive}"
           release_dir="${RUNNER_TEMP}/workflow-plugin-github-release-verify"
           rm -rf "${release_dir}"
           mkdir -p "${release_dir}"
           tar -xzf "${archive}" -C "${release_dir}"
-          wfctl plugin validate-contract --for-publish --tag "${{ github.ref_name }}" --release-dir "${release_dir}" .
+          test -f "${release_dir}/plugin.json"
+          test ! -L "${release_dir}/plugin.json"
+          wfctl plugin validate-contract --for-publish --tag "${GITHUB_REF_NAME}" --release-dir "${release_dir}" .
+      # workflow#765: runtime truth-check via plugin verify-capabilities.
+      - name: Verify capabilities (runtime truth-check)
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          case "$RUNNER_ARCH" in
+            amd64) expected=dist/workflow-plugin-github_linux_amd64_v1/workflow-plugin-github ;;
+            arm64) expected=dist/workflow-plugin-github_linux_arm64_v8.0/workflow-plugin-github ;;
+            *) exit 1 ;;
+          esac
+          test -d dist
+          test ! -L dist
+          test -f dist/artifacts.json
+          test ! -L dist/artifacts.json
+          checkout=$(pwd -P)
+          test "$(realpath -e -- dist/artifacts.json)" = "$checkout/dist/artifacts.json"
+          BIN=$(jq -ers --arg arch "$RUNNER_ARCH" --arg expected "$expected" '
+            if length != 1 or (.[0] | type) != "array" then error("expected one artifact inventory")
+            else .[0] end
+            | [.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch
+              and .name=="workflow-plugin-github" and .extra.ID=="workflow-plugin-github")]
+            | if length != 1 then error("expected exactly one native plugin")
+              elif .[0].path != $expected then error("unexpected native plugin path")
+              else .[0].path
+              end
+          ' dist/artifacts.json)
+          test "$(realpath -e -- "$BIN")" = "$checkout/$BIN"
+          test -f "$BIN"
+          test ! -L "$BIN"
+          test -r "$BIN"
+          test -x "$BIN"
+          release_dir="${RUNNER_TEMP}/workflow-plugin-github-release-verify"
+          test -f "$release_dir/plugin.json"
+          test ! -L "$release_dir/plugin.json"
+          test -f "$release_dir/workflow-plugin-github"
+          test ! -L "$release_dir/workflow-plugin-github"
+          cmp -s "$BIN" "$release_dir/workflow-plugin-github"
+          wfctl plugin verify-capabilities --binary "$BIN" "$release_dir"
       - name: Publish release (was draft during asset upload)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
