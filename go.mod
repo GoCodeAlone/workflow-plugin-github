@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/GoCodeAlone/workflow v0.95.1
-	github.com/GoCodeAlone/workflow-plugin-compute-core v0.9.4
+	github.com/GoCodeAlone/workflow-plugin-compute-core v0.10.0
 	github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/gofrs/flock v0.12.1
