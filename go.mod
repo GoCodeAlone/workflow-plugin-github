@@ -5,8 +5,8 @@ go 1.27.2
 toolchain go1.27.4
 
 require (
-	github.com/GoCodeAlone/workflow v0.95.1
-	github.com/GoCodeAlone/workflow-plugin-compute-core v0.10.0
+	github.com/GoCodeAlone/workflow v0.96.2
+	github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1
 	github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/gofrs/flock v0.12.1
@@ -24,12 +24,12 @@ require (
 	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/DataDog/datadog-go/v5 v5.8.3 // indirect
 	github.com/GoCodeAlone/go-plugin v1.8.0 // indirect
-	github.com/GoCodeAlone/modular v1.13.7 // indirect
-	github.com/GoCodeAlone/modular/modules/auth v1.20.0 // indirect
-	github.com/GoCodeAlone/modular/modules/cache v1.19.1 // indirect
-	github.com/GoCodeAlone/modular/modules/eventbus/v2 v2.12.2 // indirect
-	github.com/GoCodeAlone/modular/modules/jsonschema v1.19.1 // indirect
-	github.com/GoCodeAlone/modular/modules/reverseproxy/v2 v2.12.1 // indirect
+	github.com/GoCodeAlone/modular v1.15.0 // indirect
+	github.com/GoCodeAlone/modular/modules/auth v1.21.1 // indirect
+	github.com/GoCodeAlone/modular/modules/cache v1.20.1 // indirect
+	github.com/GoCodeAlone/modular/modules/eventbus/v2 v2.13.1 // indirect
+	github.com/GoCodeAlone/modular/modules/jsonschema v1.20.1 // indirect
+	github.com/GoCodeAlone/modular/modules/reverseproxy/v2 v2.13.1 // indirect
 	github.com/GoCodeAlone/yaegi v0.17.2 // indirect
 	github.com/IBM/sarama v1.50.3 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect

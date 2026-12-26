@@ -25,24 +25,14 @@ jobs:
             exit 1
           fi
 
-      - name: Install wfctl v0.95.1
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
-          WFCTL_VERSION: v0.95.1
-        run: |
-          set -euo pipefail
-          runner_arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          asset="wfctl-linux-${runner_arch}"
-          download_dir="$(mktemp -d)"
-          gh release download "${WFCTL_VERSION}" \
-            --repo GoCodeAlone/workflow \
-            --pattern "${asset}" \
-            --pattern checksums.txt \
-            --dir "${download_dir}"
-          (cd "${download_dir}" && grep "  ${asset}$" checksums.txt | sha256sum -c -)
-          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
-          install -m 0755 "${download_dir}/${asset}" "${RUNNER_TEMP}/wfctl-bin/wfctl"
-          echo "${RUNNER_TEMP}/wfctl-bin" >> "$GITHUB_PATH"
+      - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.96.2
+          expected-sha256: ad4d84a3166be89f380428d7557ec8059a858a6c124ecf0cae474fec4ffda093 # linux-amd64
+          use-cache: 'false'
+          skip-update: true
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          token: ''
 
       - name: Validate strict plugin contracts
         run: wfctl plugin validate --file plugin.json --strict-contracts
