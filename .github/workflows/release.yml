@@ -162,7 +162,6 @@ jobs:
           push: true
           tags: |
             ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:${{ github.ref_name }}
-            ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:latest
 
   notify-workflow-registry:
     name: Notify workflow-registry

@@ -975,11 +975,68 @@ func TestReleasePublishesGitHubActionsRunnerJobImage(t *testing.T) {
 		"platforms: linux/amd64,linux/arm64",
 		"push: true",
 		"ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:${{ github.ref_name }}",
-		"ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:latest",
 	} {
 		if !strings.Contains(job, want) {
 			t.Fatalf("publish-runner-job-image job must include %q so the runner-job image is available to workflow-compute agents", want)
 		}
+	}
+	if err := validateRunnerJobVersionOnlyTags(data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const runnerJobVersionTag = "ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:${{ github.ref_name }}"
+
+// Parse the actual publish step, not a raw substring that can coexist with
+// a mutable alias or appear in a comment. One exact version tag is required.
+func validateRunnerJobVersionOnlyTags(data []byte) error {
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Uses string
+				With struct{ Tags string }
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		return err
+	}
+	publishers := 0
+	for _, step := range workflow.Jobs["publish-runner-job-image"].Steps {
+		if strings.HasPrefix(step.Uses, "docker/build-push-action@") {
+			publishers++
+			if strings.TrimSpace(step.With.Tags) != runnerJobVersionTag {
+				return fmt.Errorf("runner-job publication requires only the exact release version tag")
+			}
+		}
+	}
+	if publishers != 1 {
+		return fmt.Errorf("runner-job publication requires exactly one image publish step")
+	}
+	return nil
+}
+
+func TestRunnerJobVersionOnlyTagsRefuseAliases(t *testing.T) {
+	data, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRunnerJobVersionOnlyTags(data); err != nil {
+		t.Fatal(err)
+	}
+	for name, replacement := range map[string]string{
+		"latest":        runnerJobVersionTag + "\n            ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:latest",
+		"other-alias":   runnerJobVersionTag + "\n            ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:stable",
+		"duplicate":     runnerJobVersionTag + "\n            " + runnerJobVersionTag,
+		"wrong-version": "ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:v0.0.0",
+		"missing-tag":   "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := bytes.Replace(data, []byte(runnerJobVersionTag), []byte(replacement), 1)
+			if err := validateRunnerJobVersionOnlyTags(bad); err == nil {
+				t.Fatal("non-version-only runner image publication accepted")
+			}
+		})
 	}
 }
 
