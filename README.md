@@ -268,3 +268,15 @@ make install DESTDIR=/path/to/workflow
 ## License
 
 MIT
+
+### Linux detached-process cleanup prerequisites
+
+The standalone Linux runner job owns its child tree via the kernel child-subreaper
+and requires procfs thread child enumeration (`/proc/self/task/<tid>/children`).
+An unavailable or incomplete view is a cleanup error, not evidence that the
+workload has exited; artifacts and successful managed capture remain gated on
+verified cleanup. An empty census must also be confirmed by the kernel reporting
+no remaining children (`wait4`/`ECHILD`). Signaling an enumerated child requires the same Linux process
+identity and parent plus a pidfd; no numeric-PID fallback is used if the kernel
+or sandbox does not support pidfds. Neither mechanism claims host isolation or
+support for an arbitrary shared process namespace.

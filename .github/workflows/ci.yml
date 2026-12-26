@@ -25,7 +25,27 @@ jobs:
         env:
           GOPRIVATE: github.com/GoCodeAlone/*
           GONOSUMCHECK: github.com/GoCodeAlone/*
-      - run: go test ./... -v -race -count=1
+      - name: Run full race suite and verify mandatory Linux cleanup/capture evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./.github/scripts/verify-go-test-receipt -race -count=1
+          receipt=$(mktemp "$RUNNER_TEMP/provider-test-events.XXXXXXXX")
+          trap 'rm -f "$receipt"' EXIT
+          go test ./... -json -race -count=1 | tee "$receipt"
+          go run ./.github/scripts/verify-go-test-receipt "$receipt" \
+            github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job \
+            TestT916RunGitHubJobReapsDetachedProcessesBeforeArtifactCollection \
+            TestT916DetachedRunnerSessionIsReapedBeforeArtifactCollection \
+            TestManagedListenerActualEntry \
+            TestManagedListenerActualEntry/exit_zero \
+            TestManagedLocalOutputActualEntry \
+            TestManagedLocalOutputActualEntry/collected \
+            TestManagedLocalOutputActualEntry/local_only \
+            TestManagedLocalOutputActualEntry/capture_deadline \
+            TestManagedAttachActualEntry \
+            TestManagedAttachActualEntry/artifact \
+            TestManagedAttachActualEntry/proof_only
         env:
           GOPRIVATE: github.com/GoCodeAlone/*
           GONOSUMCHECK: github.com/GoCodeAlone/*
