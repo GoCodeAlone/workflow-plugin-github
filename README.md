@@ -4,6 +4,16 @@
 
 GitHub integration plugin for the [workflow engine](https://github.com/GoCodeAlone/workflow). Provides GitHub webhook handling and GitHub Actions workflow management.
 
+## Release compatibility
+
+The proposed root provider patch `v1.1.3` adopts Compute Core v0.10.0 without
+advertising or activating optional lease-attempt binding. Provider and managed
+attachment contracts, runner behavior, and engine compatibility remain
+unchanged. The independent, standard-library-only `runnerapi` module is not
+changed or released by this update; the root provider retains its existing
+published `runnerapi` v0.10.0 dependency. Host-owned assignment authority,
+negotiation, and staged runtime adoption remain separately qualified actions.
+
 ## Capabilities
 
 ### Module: `git.webhook`
