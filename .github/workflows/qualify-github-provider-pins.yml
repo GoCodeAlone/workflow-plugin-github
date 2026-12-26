@@ -1,0 +1,195 @@
+# Temporary public dependency qualification only. Never merge this workflow.
+name: Qualify GitHub provider dependency pins (temporary)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, converted_to_draft]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'qualification/github-workflow-core-v0962-v0121' &&
+      github.event.pull_request.base.sha == '3b6b77e3e055a675d57b7718091a5b1e0584976e'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 3b6b77e3e055a675d57b7718091a5b1e0584976e
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Resolve exact two public module pins
+        env:
+          BASE: 3b6b77e3e055a675d57b7718091a5b1e0584976e
+          TREE: 65bdc8ab8313f25b3db2506714befcd4bf8a7a50
+          FROZEN_TREE: e713932338ae7e1df257f95a1b3d06ecfcde2aba
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GOWORK: off
+          GOENV: off
+          GOFLAGS: ''
+          GOTOOLCHAIN: local
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ''
+          GONOPROXY: none
+          GONOSUMDB: none
+          GOVCS: '*:off'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=initial
+          mark() { stage="$1"; printf 'QUALIFICATION_STAGE %s\n' "$stage"; }
+          trap 'rc=$?; printf "::error::qualification refused stage=%s rc=%s line=%s\n" "$stage" "$rc" "$LINENO" >&2; exit "$rc"' ERR
+
+          mark source-preflight
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-github
+          test "$GITHUB_HEAD_REF" = qualification/github-workflow-core-v0962-v0121
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git hash-object go.mod)" = 3f008e8898e74256be9e357b2ed348d9f621b6c7
+          test "$(git hash-object go.sum)" = c568a431361206bb87856b5f7bc2e55ea41c2694
+          test "$(git hash-object .github/workflows/release.yml)" = d84586313a61ffc6c0e9c8b01d20f1ca451661c3
+          test "$(git hash-object .github/workflows/wfctl-validate.yml)" = 622b8243fbc8f59a4e623296bea869c1f5efd431
+          test "$(go version)" = 'go version go1.27.5 linux/amd64'
+          scratch=$(mktemp -d "$RUNNER_TEMP/github-provider-pin.XXXXXXXX")
+          out="$RUNNER_TEMP/github-provider-pin-receipt"
+          test ! -e "$out"
+          mkdir "$out" "$scratch/baseline" "$scratch/candidate" "$scratch/modcache" "$scratch/gocache" "$scratch/gotmp"
+          export GOMODCACHE="$scratch/modcache" GOCACHE="$scratch/gocache" GOTMPDIR="$scratch/gotmp"
+          mark baseline-archive
+          git archive "$BASE" | tar -x -C "$scratch/baseline"
+          git archive "$BASE" | tar -x -C "$scratch/candidate"
+          cp go.mod "$out/baseline.go.mod"
+          cp go.sum "$out/baseline.go.sum"
+
+          # Exact frozen incomplete source input; original go.sum is held
+          # until independent review of the resolver receipt. Never publish it.
+          printf '%s' 'ZGlmZiAtLWdpdCBhLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sIGIvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKaW5kZXggZDg0NTg2MzEzYTYxZmZjNmMwZTljOGIwMWQyMGYxY2E0NTE2NjFjMy4uYWU3MmU1MjQ2ZTUxM2ZlZGQ5MmE2MzVjODZmOTQxZWE4MDNjNTVhNyAxMDA2NDQKLS0tIGEvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKKysrIGIvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKQEAgLTE3LDI0ICsxNywxNCBAQCBqb2JzOgogICAgICAgICB3aXRoOgogICAgICAgICAgIGdvLXZlcnNpb24tZmlsZTogZ28ubW9kCiAgICAgICAgICAgY2FjaGU6IGZhbHNlCi0gICAgICAtIG5hbWU6IEluc3RhbGwgd2ZjdGwgdjAuOTUuMQotICAgICAgICBlbnY6Ci0gICAgICAgICAgR0hfVE9LRU46ICR7eyBzZWNyZXRzLlJFTEVBU0VTX1RPS0VOIHx8IGdpdGh1Yi50b2tlbiB9fQotICAgICAgICAgIFdGQ1RMX1ZFUlNJT046IHYwLjk1LjEKLSAgICAgICAgcnVuOiB8Ci0gICAgICAgICAgc2V0IC1ldW8gcGlwZWZhaWwKLSAgICAgICAgICBydW5uZXJfYXJjaD0kKHVuYW1lIC1tIHwgc2VkICdzL3g4Nl82NC9hbWQ2NC87cy9hYXJjaDY0L2FybTY0LycpCi0gICAgICAgICAgYXNzZXQ9IndmY3RsLWxpbnV4LSR7cnVubmVyX2FyY2h9IgotICAgICAgICAgIGRvd25sb2FkX2Rpcj0iJChta3RlbXAgLWQpIgotICAgICAgICAgIGdoIHJlbGVhc2UgZG93bmxvYWQgIiR7V0ZDVExfVkVSU0lPTn0iIFwKLSAgICAgICAgICAgIC0tcmVwbyBHb0NvZGVBbG9uZS93b3JrZmxvdyBcCi0gICAgICAgICAgICAtLXBhdHRlcm4gIiR7YXNzZXR9IiBcCi0gICAgICAgICAgICAtLXBhdHRlcm4gY2hlY2tzdW1zLnR4dCBcCi0gICAgICAgICAgICAtLWRpciAiJHtkb3dubG9hZF9kaXJ9IgotICAgICAgICAgIChjZCAiJHtkb3dubG9hZF9kaXJ9IiAmJiBncmVwICIgICR7YXNzZXR9JCIgY2hlY2tzdW1zLnR4dCB8IHNoYTI1NnN1bSAtYyAtKQotICAgICAgICAgIG1rZGlyIC1wICIke1JVTk5FUl9URU1QfS93ZmN0bC1iaW4iCi0gICAgICAgICAgaW5zdGFsbCAtbSAwNzU1ICIke2Rvd25sb2FkX2Rpcn0vJHthc3NldH0iICIke1JVTk5FUl9URU1QfS93ZmN0bC1iaW4vd2ZjdGwiCi0gICAgICAgICAgZWNobyAiJHtSVU5ORVJfVEVNUH0vd2ZjdGwtYmluIiA+PiAiJEdJVEhVQl9QQVRIIgorICAgICAgLSB1c2VzOiBHb0NvZGVBbG9uZS9zZXR1cC13ZmN0bEAyZTA5MTVjYzUyZGMwNTBiZDAwNGRkMjExNmVlMTUxZjVjMjQzZGU3ICMgdjEuMy4wCisgICAgICAgIHdpdGg6CisgICAgICAgICAgdmVyc2lvbjogdjAuOTYuMgorICAgICAgICAgIGV4cGVjdGVkLXNoYTI1NjogYWQ0ZDg0YTMxNjZiZTg5ZjM4MDQyOGQ3NTU3ZWM4MDU5YTg1OGE2YzEyNGVjZjBjYWU0NzRmZWM0ZmZkYTA5MyAjIGxpbnV4LWFtZDY0CisgICAgICAgICAgdXNlLWNhY2hlOiAnZmFsc2UnCisgICAgICAgICAgc2tpcC11cGRhdGU6IHRydWUKKyAgICAgICAgICBpbnN0YWxsLWRpcjogJHt7IHJ1bm5lci50ZW1wIH19L3dmY3RsLWJpbgorICAgICAgICAgIHRva2VuOiAnJwogICAgICAgLSBuYW1lOiBWYWxpZGF0ZSBwbHVnaW4gY29udHJhY3QgZm9yIHB1Ymxpc2ggKHByZS1idWlsZCkKICAgICAgICAgcnVuOiB3ZmN0bCBwbHVnaW4gdmFsaWRhdGUtY29udHJhY3QgLS1mb3ItcHVibGlzaCAtLXRhZyAiJHt7IGdpdGh1Yi5yZWZfbmFtZSB9fSIgLgogICAgICAgLSB1c2VzOiBnb3JlbGVhc2VyL2dvcmVsZWFzZXItYWN0aW9uQDVkYWYxZTkxNWE1ZjBhZjAxZGRiY2Q4OWE0M2I4MDYxZmY0ZjFhODkgIyB2Ny4yLjIKZGlmZiAtLWdpdCBhLy5naXRodWIvd29ya2Zsb3dzL3dmY3RsLXZhbGlkYXRlLnltbCBiLy5naXRodWIvd29ya2Zsb3dzL3dmY3RsLXZhbGlkYXRlLnltbAppbmRleCA2MjJiODI0M2ZiYzhmNTlhNGU2MjMyOTZiZWE4NjljMWY1ZWZkNDMxLi40OWFjZmMwYzEwNGM1MTc2NTE0ZTMyYWYzZDg0YzQ3NzQ3MTE5Yzg2IDEwMDY0NAotLS0gYS8uZ2l0aHViL3dvcmtmbG93cy93ZmN0bC12YWxpZGF0ZS55bWwKKysrIGIvLmdpdGh1Yi93b3JrZmxvd3Mvd2ZjdGwtdmFsaWRhdGUueW1sCkBAIC0yNSwyNCArMjUsMTQgQEAgam9iczoKICAgICAgICAgICAgIGV4aXQgMQogICAgICAgICAgIGZpCiAKLSAgICAgIC0gbmFtZTogSW5zdGFsbCB3ZmN0bCB2MC45NS4xCi0gICAgICAgIGVudjoKLSAgICAgICAgICBHSF9UT0tFTjogJHt7IHNlY3JldHMuUkVMRUFTRVNfVE9LRU4gfHwgZ2l0aHViLnRva2VuIH19Ci0gICAgICAgICAgV0ZDVExfVkVSU0lPTjogdjAuOTUuMQotICAgICAgICBydW46IHwKLSAgICAgICAgICBzZXQgLWV1byBwaXBlZmFpbAotICAgICAgICAgIHJ1bm5lcl9hcmNoPSQodW5hbWUgLW0gfCBzZWQgJ3MveDg2XzY0L2FtZDY0LztzL2FhcmNoNjQvYXJtNjQvJykKLSAgICAgICAgICBhc3NldD0id2ZjdGwtbGludXgtJHtydW5uZXJfYXJjaH0iCi0gICAgICAgICAgZG93bmxvYWRfZGlyPSIkKG1rdGVtcCAtZCkiCi0gICAgICAgICAgZ2ggcmVsZWFzZSBkb3dubG9hZCAiJHtXRkNUTF9WRVJTSU9OfSIgXAotICAgICAgICAgICAgLS1yZXBvIEdvQ29kZUFsb25lL3dvcmtmbG93IFwKLSAgICAgICAgICAgIC0tcGF0dGVybiAiJHthc3NldH0iIFwKLSAgICAgICAgICAgIC0tcGF0dGVybiBjaGVja3N1bXMudHh0IFwKLSAgICAgICAgICAgIC0tZGlyICIke2Rvd25sb2FkX2Rpcn0iCi0gICAgICAgICAgKGNkICIke2Rvd25sb2FkX2Rpcn0iICYmIGdyZXAgIiAgJHthc3NldH0kIiBjaGVja3N1bXMudHh0IHwgc2hhMjU2c3VtIC1jIC0pCi0gICAgICAgICAgbWtkaXIgLXAgIiR7UlVOTkVSX1RFTVB9L3dmY3RsLWJpbiIKLSAgICAgICAgICBpbnN0YWxsIC1tIDA3NTUgIiR7ZG93bmxvYWRfZGlyfS8ke2Fzc2V0fSIgIiR7UlVOTkVSX1RFTVB9L3dmY3RsLWJpbi93ZmN0bCIKLSAgICAgICAgICBlY2hvICIke1JVTk5FUl9URU1QfS93ZmN0bC1iaW4iID4+ICIkR0lUSFVCX1BBVEgiCisgICAgICAtIHVzZXM6IEdvQ29kZUFsb25lL3NldHVwLXdmY3RsQDJlMDkxNWNjNTJkYzA1MGJkMDA0ZGQyMTE2ZWUxNTFmNWMyNDNkZTcgIyB2MS4zLjAKKyAgICAgICAgd2l0aDoKKyAgICAgICAgICB2ZXJzaW9uOiB2MC45Ni4yCisgICAgICAgICAgZXhwZWN0ZWQtc2hhMjU2OiBhZDRkODRhMzE2NmJlODlmMzgwNDI4ZDc1NTdlYzgwNTlhODU4YTZjMTI0ZWNmMGNhZTQ3NGZlYzRmZmRhMDkzICMgbGludXgtYW1kNjQKKyAgICAgICAgICB1c2UtY2FjaGU6ICdmYWxzZScKKyAgICAgICAgICBza2lwLXVwZGF0ZTogdHJ1ZQorICAgICAgICAgIGluc3RhbGwtZGlyOiAke3sgcnVubmVyLnRlbXAgfX0vd2ZjdGwtYmluCisgICAgICAgICAgdG9rZW46ICcnCiAKICAgICAgIC0gbmFtZTogVmFsaWRhdGUgc3RyaWN0IHBsdWdpbiBjb250cmFjdHMKICAgICAgICAgcnVuOiB3ZmN0bCBwbHVnaW4gdmFsaWRhdGUgLS1maWxlIHBsdWdpbi5qc29uIC0tc3RyaWN0LWNvbnRyYWN0cwpkaWZmIC0tZ2l0IGEvZ28ubW9kIGIvZ28ubW9kCmluZGV4IDNmMDA4ZTg4OThlNzQyNTZiZTllMzU3YjJlZDM0OGQ5ZjYyMWI2YzcuLmJmZmRjMjIxYzE5YjA5YTNkMzYwMTdiMjFhOTBjNDM5ZDI3MzE4YjQgMTAwNjQ0Ci0tLSBhL2dvLm1vZAorKysgYi9nby5tb2QKQEAgLTUsOCArNSw4IEBAIGdvIDEuMjcuMgogdG9vbGNoYWluIGdvMS4yNy40CiAKIHJlcXVpcmUgKAotCWdpdGh1Yi5jb20vR29Db2RlQWxvbmUvd29ya2Zsb3cgdjAuOTUuMQotCWdpdGh1Yi5jb20vR29Db2RlQWxvbmUvd29ya2Zsb3ctcGx1Z2luLWNvbXB1dGUtY29yZSB2MC4xMC4wCisJZ2l0aHViLmNvbS9Hb0NvZGVBbG9uZS93b3JrZmxvdyB2MC45Ni4yCisJZ2l0aHViLmNvbS9Hb0NvZGVBbG9uZS93b3JrZmxvdy1wbHVnaW4tY29tcHV0ZS1jb3JlIHYwLjEyLjEKIAlnaXRodWIuY29tL0dvQ29kZUFsb25lL3dvcmtmbG93LXBsdWdpbi1naXRodWIvcnVubmVyYXBpIHYwLjEwLjAKIAlnaXRodWIuY29tL2NvcmVvcy9nby1zeXN0ZW1kL3YyMiB2MjIuNy4wCiAJZ2l0aHViLmNvbS9nb2Zycy9mbG9jayB2MC4xMi4xCg==' | base64 -d > "$out/source-input.patch"
+          printf '%s  %s\n' c5341b7010eb439e54b1305ea9486efe44d22876f0564b04d613adc1d88e866e "$out/source-input.patch" | sha256sum -c -
+          mark frozen-patch-apply
+          git -C "$scratch/candidate" apply --check "$out/source-input.patch"
+          git -C "$scratch/candidate" apply "$out/source-input.patch"
+          test "$(git -C "$scratch/candidate" hash-object go.mod)" = bffdc221c19b09a3d36017b21a90c439d27318b4
+          test "$(git -C "$scratch/candidate" hash-object go.sum)" = c568a431361206bb87856b5f7bc2e55ea41c2694
+          test "$(git -C "$scratch/candidate" hash-object .github/workflows/release.yml)" = ae72e5246e513fedd92a635c86f941ea803c55a7
+          test "$(git -C "$scratch/candidate" hash-object .github/workflows/wfctl-validate.yml)" = 49acfc0c104c5176514e32af3d84c47747119c86
+          mark frozen-tree
+          GIT_INDEX_FILE="$scratch/frozen.index" git read-tree "$BASE"
+          GIT_INDEX_FILE="$scratch/frozen.index" git --work-tree="$scratch/candidate" add -- go.mod .github/workflows/release.yml .github/workflows/wfctl-validate.yml
+          test "$(GIT_INDEX_FILE="$scratch/frozen.index" git write-tree)" = "$FROZEN_TREE"
+
+          cd "$scratch/baseline"
+          mark baseline-graph
+          go mod graph > "$out/baseline.graph"
+          go list -mod=readonly -m all > "$out/baseline.list"
+          cmp "$out/baseline.go.mod" go.mod
+          cmp "$out/baseline.go.sum" go.sum
+          go mod edit -json > "$out/baseline.requirements.json"
+          mark baseline-module-contract
+          jq -e '.Module.Path == "github.com/GoCodeAlone/workflow-plugin-github" and
+            .Go == "1.27.2" and .Toolchain == "go1.27.4" and
+            .Replace == null and .Exclude == null and .Retract == null and
+            ([.Require[] | select(.Indirect != true and .Path == "github.com/GoCodeAlone/workflow" and .Version == "v0.95.1")]|length)==1 and
+            ([.Require[] | select(.Indirect != true and .Path == "github.com/GoCodeAlone/workflow-plugin-compute-core" and .Version == "v0.10.0")]|length)==1 and
+            ([.Require[] | select(.Indirect != true and .Path == "github.com/GoCodeAlone/workflow-plugin-github/runnerapi" and .Version == "v0.10.0")]|length)==1' "$out/baseline.requirements.json" >/dev/null
+
+          cd "$scratch/candidate"
+          mark candidate-tidy
+          go mod tidy
+          cp go.mod "$out/candidate.go.mod"
+          cp go.sum "$out/candidate.go.sum"
+          mark candidate-tidy-clean
+          go mod tidy -diff
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          mark candidate-graph
+          go mod graph > "$out/candidate.graph"
+          go list -mod=readonly -m all > "$out/candidate.list"
+          go list -mod=readonly -deps ./... > "$out/candidate.packages"
+          test -s "$out/candidate.packages"
+          mark candidate-mod-verify
+          go mod verify
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          go mod edit -json > "$out/candidate.requirements.json"
+          mark exact-direct-contract
+          jq -e --slurpfile base "$out/baseline.requirements.json" '
+            def direct: [.Require[] | select(.Indirect != true) | {Path,Version}] | sort_by(.Path);
+            .Module == $base[0].Module and .Go == $base[0].Go and
+            .Toolchain == $base[0].Toolchain and .Replace == $base[0].Replace and
+            .Exclude == $base[0].Exclude and .Retract == $base[0].Retract and
+            (direct == ($base[0] | direct | map(
+              if .Path == "github.com/GoCodeAlone/workflow" then .Version = "v0.96.2"
+              elif .Path == "github.com/GoCodeAlone/workflow-plugin-compute-core" then .Version = "v0.12.1"
+              else . end)))
+          ' "$out/candidate.requirements.json" >/dev/null
+          # No direct version may silently move in the resolved MVS build list.
+          jq -r '.Require[] | select(.Indirect != true) | "\(.Path) \(.Version)"' "$out/candidate.requirements.json" |
+            while IFS= read -r pinned; do grep -Fx -- "$pinned" "$out/candidate.list"; done
+          mark independent-checksums
+          grep -Fx 'github.com/GoCodeAlone/workflow v0.96.2 h1:t3RtUtMPhbARctFY23FVnjRgRY8uFRTKvbbaOQwSVP8=' go.sum
+          grep -Fx 'github.com/GoCodeAlone/workflow v0.96.2/go.mod h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=' go.sum
+          grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1 h1:0QKc4+QkMigpVOsCLNtA2qsCalVTNNR7qBlhT8JtxPg=' go.sum
+          grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1/go.mod h1:85N+8QZUF3qHl3NibVPUEuDJmCdUaj5yOXMmv/aQZU4=' go.sum
+          grep -Fx 'github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0 h1:mWvAuTN8uo10+93QfdwlTzk0LykbtKxSEzyc/BqQZAQ=' go.sum
+          grep -Fx 'github.com/GoCodeAlone/workflow-plugin-github/runnerapi v0.10.0/go.mod h1:l2oNIgiSlZxf6UJCTS9uQsA6EG2zdzEgJj/acxg8Sbs=' go.sum
+          grep -Fx 'golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=' go.sum
+          grep -Fx 'golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' go.sum
+          mark workflow-origin
+          go mod download -json github.com/GoCodeAlone/workflow@v0.96.2 |
+            jq -e '{Path,Version,Sum,GoModSum,Origin} |
+              select(.Path == "github.com/GoCodeAlone/workflow" and .Version == "v0.96.2" and
+                .Sum == "h1:t3RtUtMPhbARctFY23FVnjRgRY8uFRTKvbbaOQwSVP8=" and
+                .GoModSum == "h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=" and
+                .Origin.VCS == "git" and .Origin.URL == "https://github.com/GoCodeAlone/workflow" and
+                .Origin.Ref == "refs/tags/v0.96.2" and .Origin.Hash == "adca6deffd870efa2db1966e2821cfdb9701531b")' > "$out/workflow-origin.json"
+          mark core-origin
+          go mod download -json github.com/GoCodeAlone/workflow-plugin-compute-core@v0.12.1 |
+            jq -e '{Path,Version,Sum,GoModSum,Origin} |
+              select(.Path == "github.com/GoCodeAlone/workflow-plugin-compute-core" and .Version == "v0.12.1" and
+                .Sum == "h1:0QKc4+QkMigpVOsCLNtA2qsCalVTNNR7qBlhT8JtxPg=" and
+                .GoModSum == "h1:85N+8QZUF3qHl3NibVPUEuDJmCdUaj5yOXMmv/aQZU4=" and
+                .Origin.VCS == "git" and .Origin.URL == "https://github.com/GoCodeAlone/workflow-plugin-compute-core" and
+                .Origin.Ref == "refs/tags/v0.12.1" and .Origin.Hash == "ec6688c79268fa9f7a4c8354cd437c3b8e5d1f0f")' > "$out/core-origin.json"
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          mark exact-resolved-tree
+          test "$(git hash-object .github/workflows/release.yml)" = ae72e5246e513fedd92a635c86f941ea803c55a7
+          test "$(git hash-object .github/workflows/wfctl-validate.yml)" = 49acfc0c104c5176514e32af3d84c47747119c86
+          GIT_INDEX_FILE="$scratch/resolved.index" git -C "$GITHUB_WORKSPACE" read-tree "$BASE"
+          GIT_INDEX_FILE="$scratch/resolved.index" git -C "$GITHUB_WORKSPACE" --work-tree="$scratch/candidate" add --all
+          GIT_INDEX_FILE="$scratch/resolved.index" git -C "$GITHUB_WORKSPACE" diff --cached --name-only "$BASE" |
+            LC_ALL=C sort > "$out/resolved.paths"
+          printf '%s\n' .github/workflows/release.yml .github/workflows/wfctl-validate.yml go.mod go.sum |
+            cmp - "$out/resolved.paths"
+          GIT_INDEX_FILE="$scratch/resolved.index" git -C "$GITHUB_WORKSPACE" write-tree > "$out/resolved.tree"
+          mark final-artifact-receipt
+          cd "$out"
+          for f in go.mod go.sum; do
+            rc=0
+            diff -u --label "baseline/$f" --label "candidate/$f" "baseline.$f" "candidate.$f" > "$f.diff" || rc=$?
+            test "$rc" -eq 1
+          done
+          printf 'base=%s\ntree=%s\nfrozen_tree=%s\nsource_patch_sha=%s\npr_head=%s\nworkflow_sha=%s\nrun=%s\nattempt=%s\ngo=1.27.5\n' \
+            "$BASE" "$TREE" "$FROZEN_TREE" c5341b7010eb439e54b1305ea9486efe44d22876f0564b04d613adc1d88e866e \
+            "$PR_HEAD" "$WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > receipt.txt
+          sha256sum source-input.patch baseline.go.mod baseline.go.sum baseline.graph baseline.list baseline.requirements.json \
+            candidate.go.mod candidate.go.sum candidate.graph candidate.list candidate.packages candidate.requirements.json \
+            go.mod.diff go.sum.diff workflow-origin.json core-origin.json resolved.paths resolved.tree receipt.txt > checksums.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: github-provider-dependency-pin-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/github-provider-pin-receipt/
+          if-no-files-found: error
+          retention-days: 3
