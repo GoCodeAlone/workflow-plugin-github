@@ -59,29 +59,10 @@ func VerifyManagedJobLeafV2(ctx context.Context, raw []byte, policy ManagedJobLe
 	if !ok {
 		return fail(ErrQueuedDemandUncertain)
 	}
-	owner, repo, _, _ := parseRepository(p.Repository)
-	if !managedJobLeafV2CredentialValid(credential, p, owner) {
-		return fail(ErrQueuedDemandUnavailable)
-	}
-	work, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	work, expire := context.WithDeadline(work, credential.expires)
-	defer expire()
-	v := managedJobLeafV2Reader{policy: p, compiled: compiled, base: fmt.Sprintf("%s/repos/%s/%s", defaultGitHubAPIBaseURL, url.PathEscape(owner), url.PathEscape(repo)), group: fmt.Sprintf("%s/orgs/%s/actions/runner-groups/%d", defaultGitHubAPIBaseURL, url.PathEscape(owner), p.GroupID), token: credential.token, client: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	first, err := v.observe(work)
-	if err != nil {
+	if _, err := stableManagedJobLeafV2Census(ctx, p, credential, transport, &compiled); err != nil {
 		return fail(err)
 	}
-	second, err := v.observe(work)
-	if err != nil {
-		return fail(err)
-	}
-	if err := work.Err(); err != nil {
-		return fail(err)
-	}
-	if !managedJobLeafV2CredentialValid(credential, p, owner) || !reflect.DeepEqual(first, second) {
-		return fail(ErrQueuedDemandUncertain)
-	}
+
 	return ManagedJobLeafV2Verification{Target: compiled.Target, RequestDigest: compiled.RequestDigest, PolicyDigest: digest, BlobID: p.BlobID, SHA256: p.SHA256, GroupID: p.GroupID, ObservedAt: time.Now().UTC()}, nil
 }
 
@@ -91,16 +72,28 @@ func managedJobLeafV2CredentialValid(c InstallationCredential, p ManagedJobLeafV
 
 func freezeManagedJobLeafV2Policy(p ManagedJobLeafV2Policy, c ManagedQueuedWorkflowV2) (ManagedJobLeafV2Policy, string, bool) {
 	fail := func() (ManagedJobLeafV2Policy, string, bool) { return ManagedJobLeafV2Policy{}, "", false }
+	if !strings.EqualFold(p.Repository, c.Target.Repository) || p.RepositoryID != c.Target.RepositoryID || p.WorkflowID != c.Target.WorkflowID || p.Path != c.Target.WorkflowPath || p.Ref != c.Target.Ref || p.GroupID != c.RunnerGroupID || p.GroupName != c.Spec.RunnerGroup || p.SHA256 != c.WorkflowBlobSHA256 {
+		return fail()
+	}
+	p, digest, ok := freezeManagedJobLeafV2RoutePolicy(p)
+	if !ok || p.Slots[c.JobSlot] == "" || !exactRunnerObservationLabels(c.Target.Labels, append(slices.Clone(p.BaseLabels), v2LeafMarker(p.RepositoryID, c.Target.RunID, c.Target.Attempt, c.JobSlot))) {
+		return fail()
+	}
+	return p, digest, true
+}
+
+// Candidate-independent route policy uses the same canonical digest and
+// detachment as the selected wrapper. Validate the complete five-label
+// grammar without needing a selected job, task, worker or runner name.
+func freezeManagedJobLeafV2RoutePolicy(p ManagedJobLeafV2Policy) (ManagedJobLeafV2Policy, string, bool) {
+	fail := func() (ManagedJobLeafV2Policy, string, bool) { return ManagedJobLeafV2Policy{}, "", false }
 	owner, repo, canonical, err := parseRepository(p.Repository)
-	if err != nil || p.Repository != owner+"/"+repo || !p.Binding.valid() || !strings.EqualFold(p.Repository, c.Target.Repository) || p.RepositoryID != c.Target.RepositoryID || p.WorkflowID != c.Target.WorkflowID || p.Path != c.Target.WorkflowPath || p.Ref != c.Target.Ref || p.Ref != "refs/heads/main" || p.GroupID != c.RunnerGroupID || p.GroupName != c.Spec.RunnerGroup || !isFullGitSHA(p.BlobID) || p.BlobID != strings.ToLower(p.BlobID) || !validManagedJobBlobSHA(p.SHA256) || p.SHA256 != c.WorkflowBlobSHA256 || len(p.Slots) == 0 || len(p.Slots) > 100 || len(p.BaseLabels) != 5 {
+	if err != nil || p.Repository != owner+"/"+repo || !p.Binding.valid() || p.Ref != "refs/heads/main" || p.GroupID <= 0 || !approvedStringLength(p.GroupName, 1, 100) || strings.TrimSpace(p.GroupName) != p.GroupName || !canonicalV2GitSHA(p.BlobID) || !validManagedJobBlobSHA(p.SHA256) || len(p.Slots) == 0 || len(p.Slots) > 100 || !validManagedJobLeafV2BaseLabels(p.BaseLabels) || !validQueuedJobScope(p.Repository, p.RepositoryID, p.WorkflowID, p.Path, p.Ref, p.BaseLabels) {
 		return fail()
 	}
 	p.Repository = canonical
 	p.Slots = maps.Clone(p.Slots)
 	p.BaseLabels = slices.Clone(p.BaseLabels)
-	if p.Slots[c.JobSlot] == "" || !exactRunnerObservationLabels(c.Target.Labels, append(slices.Clone(p.BaseLabels), v2LeafMarker(p.RepositoryID, c.Target.RunID, c.Target.Attempt, c.JobSlot))) {
-		return fail()
-	}
 	names := map[string]bool{}
 	for slot, name := range p.Slots {
 		if !validManagedJobSlot(slot) || len(name) == 0 || len(name) > 128 || strings.TrimSpace(name) != name || !utf8.ValidString(name) || strings.ContainsAny(name, "\x00\r\n\t") || names[name] {
@@ -112,13 +105,42 @@ func freezeManagedJobLeafV2Policy(p ManagedJobLeafV2Policy, c ManagedQueuedWorkf
 		p.BaseLabels[i] = runnerObservationLabelKey(label)
 	}
 	slices.Sort(p.BaseLabels)
-	// The existing compiler validates all exact base labels; the policy's
-	// five labels above must be exactly that same tuple.
 	data, err := json.Marshal(p)
 	if err != nil {
 		return fail()
 	}
 	return p, fmt.Sprintf("%x", sha256.Sum256(append([]byte("github.managed-job-leaf-v2-policy.v1\x00"), data...))), true
+}
+
+func validManagedJobLeafV2BaseLabels(labels []string) bool {
+	if len(labels) != 5 || !exactRunnerObservationLabels(labels, labels) {
+		return false
+	}
+	normalized := make([]string, 0, 5)
+	for _, label := range labels {
+		normalized = append(normalized, runnerObservationLabelKey(label))
+	}
+	for _, label := range []string{"self-hosted", "linux", "wfc-ghp-ephemeral"} {
+		if !slices.Contains(normalized, label) {
+			return false
+		}
+	}
+	arch := 0
+	environment := 0
+	for _, label := range normalized {
+		switch label {
+		case "self-hosted", "linux", "wfc-ghp-ephemeral":
+		case "x64", "arm64":
+			arch++
+		default:
+			suffix, ok := strings.CutPrefix(label, "wfc-ghp-")
+			if !ok || !approvedEnvironment.MatchString(suffix) {
+				return false
+			}
+			environment++
+		}
+	}
+	return arch == 1 && environment == 1
 }
 
 func v2LeafMarker(repo, run, attempt int64, slot string) string {
@@ -127,7 +149,7 @@ func v2LeafMarker(repo, run, attempt int64, slot string) string {
 
 type managedJobLeafV2Reader struct {
 	policy             ManagedJobLeafV2Policy
-	compiled           ManagedQueuedWorkflowV2
+	compiled           *ManagedQueuedWorkflowV2
 	base, group, token string
 	client             *http.Client
 }
@@ -136,14 +158,43 @@ type v2CensusRun struct {
 	Event, Head, Status string
 }
 type v2CensusJob struct {
-	ID, RunnerID, GroupID                   int64
-	Name, Status, Conclusion, Runner, Group string
-	Labels                                  []string
+	ID, RunnerID, GroupID                         int64
+	Name, Slot, Status, Conclusion, Runner, Group string
+	Labels                                        []string
 }
 type v2CensusAttempt struct {
 	Run    v2CensusRun
 	Source [4]string // root tree, .github tree, workflows tree, exact blob
 	Jobs   []v2CensusJob
+}
+
+// Both public read-only paths make the same bounded successive observations.
+// A nil selected compiler denotes discovery, not authority to create a runner.
+func stableManagedJobLeafV2Census(ctx context.Context, p ManagedJobLeafV2Policy, credential InstallationCredential, transport http.RoundTripper, compiled *ManagedQueuedWorkflowV2) ([]v2CensusAttempt, error) {
+	owner, repo, _, _ := parseRepository(p.Repository)
+	if !managedJobLeafV2CredentialValid(credential, p, owner) {
+		return nil, ErrQueuedDemandUnavailable
+	}
+	work, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	work, expire := context.WithDeadline(work, credential.expires)
+	defer expire()
+	v := managedJobLeafV2Reader{policy: p, compiled: compiled, base: fmt.Sprintf("%s/repos/%s/%s", defaultGitHubAPIBaseURL, url.PathEscape(owner), url.PathEscape(repo)), group: fmt.Sprintf("%s/orgs/%s/actions/runner-groups/%d", defaultGitHubAPIBaseURL, url.PathEscape(owner), p.GroupID), token: credential.token, client: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	first, err := v.observe(work)
+	if err != nil {
+		return nil, err
+	}
+	second, err := v.observe(work)
+	if err != nil {
+		return nil, err
+	}
+	if err := work.Err(); err != nil {
+		return nil, err
+	}
+	if !managedJobLeafV2CredentialValid(credential, p, owner) || !reflect.DeepEqual(first, second) {
+		return nil, ErrQueuedDemandUncertain
+	}
+	return second, nil
 }
 
 func (v *managedJobLeafV2Reader) get(ctx context.Context, endpoint string) ([]byte, error) {
@@ -212,30 +263,55 @@ func (v *managedJobLeafV2Reader) observe(ctx context.Context) ([]v2CensusAttempt
 			if len(marker) > maxManagedJobLeafLabelBytes || !exactRunnerObservationLabels(job.Labels, append(slices.Clone(v.policy.BaseLabels), marker)) || !slices.Contains(job.Labels, marker) {
 				return nil, ErrQueuedDemandUncertain
 			}
-			// All reviewed sibling leaves must be disjoint from the actual
-			// registration inventory, not assumed disjoint by requested group.
-			compatible := true
-			for _, label := range job.Labels {
-				if !slices.ContainsFunc(v.compiled.Spec.Labels, func(s string) bool { return runnerObservationLabelKey(s) == runnerObservationLabelKey(label) }) {
-					compatible = false
-					break
-				}
-			}
-			selected := run.RunID == v.compiled.Target.RunID && run.Attempt == v.compiled.Target.Attempt && job.ID == v.compiled.Target.JobID
-			if selected {
-				if found || slot != v.compiled.JobSlot || run.Event != v.compiled.Target.Event || run.Head != v.compiled.Target.HeadSHA || !compatible || !isQueuedUnassignedJob(job, v.compiled.Target.Labels) {
+			if v.compiled == nil {
+				// A complete assigned tuple in a different group contradicts
+				// the reviewed fixed route, not merely an ineligible candidate.
+				if job.RunnerGroupID != 0 && (job.RunnerGroupID != v.policy.GroupID || job.RunnerGroupName != v.policy.GroupName) {
 					return nil, ErrQueuedDemandUncertain
 				}
-				found = true
-			} else if compatible {
-				return nil, ErrQueuedDemandAmbiguous
+				// Discovery has no registered runner inventory. Every leaf
+				// has the distinct literal marker checked above; unsupported
+				// intermediate state or impossible assignment cannot become
+				// an eligible/absent conclusion.
+				switch job.Status {
+				case "requested", "waiting", "pending":
+					return nil, ErrQueuedDemandUncertain
+				case "in_progress":
+					if job.RunnerID == 0 {
+						return nil, ErrQueuedDemandUncertain
+					}
+				case "completed":
+					if job.Conclusion == "success" && job.RunnerID == 0 {
+						return nil, ErrQueuedDemandUncertain
+					}
+				}
+			} else {
+				// All reviewed sibling leaves must be disjoint from the actual
+				// registration inventory, not assumed disjoint by requested group.
+				compatible := true
+				for _, label := range job.Labels {
+					if !slices.ContainsFunc(v.compiled.Spec.Labels, func(s string) bool { return runnerObservationLabelKey(s) == runnerObservationLabelKey(label) }) {
+						compatible = false
+						break
+					}
+				}
+				selected := run.RunID == v.compiled.Target.RunID && run.Attempt == v.compiled.Target.Attempt && job.ID == v.compiled.Target.JobID
+				if selected {
+					if found || slot != v.compiled.JobSlot || run.Event != v.compiled.Target.Event || run.Head != v.compiled.Target.HeadSHA || !compatible || !isQueuedUnassignedJob(job, v.compiled.Target.Labels) {
+						return nil, ErrQueuedDemandUncertain
+					}
+					found = true
+				} else if compatible {
+					return nil, ErrQueuedDemandAmbiguous
+				}
 			}
+
 			labels := slices.Clone(job.Labels)
 			for i, label := range labels {
 				labels[i] = runnerObservationLabelKey(label)
 			}
 			slices.Sort(labels)
-			jobs = append(jobs, v2CensusJob{ID: job.ID, RunnerID: job.RunnerID, GroupID: job.RunnerGroupID, Name: name, Status: job.Status, Conclusion: job.Conclusion, Runner: job.RunnerName, Group: job.RunnerGroupName, Labels: labels})
+			jobs = append(jobs, v2CensusJob{ID: job.ID, RunnerID: job.RunnerID, GroupID: job.RunnerGroupID, Name: name, Slot: slot, Status: job.Status, Conclusion: job.Conclusion, Runner: job.RunnerName, Group: job.RunnerGroupName, Labels: labels})
 		}
 		if err := v.verifyRun(ctx, path, run); err != nil {
 			return nil, err
@@ -251,19 +327,20 @@ func (v *managedJobLeafV2Reader) observe(ctx context.Context) ([]v2CensusAttempt
 		})
 		out = append(out, v2CensusAttempt{Run: run, Source: source, Jobs: jobs})
 	}
-	if !found {
+	if v.compiled != nil && !found {
 		return nil, ErrQueuedDemandAbsent
 	}
 	return out, nil
 }
 func (v *managedJobLeafV2Reader) target(run v2CensusRun) QueuedJobTarget {
-	t := v.compiled.Target
-	t.RunID = run.RunID
-	t.Attempt = run.Attempt
-	t.HeadSHA = run.Head
-	t.Event = run.Event
-	return t
+	// Actual reviewed policy and observed run, independent of a job/worker.
+	// Selected verification returns the original compiled.Target unchanged.
+	return managedJobLeafV2RunTarget(v.policy, run)
 }
+func managedJobLeafV2RunTarget(p ManagedJobLeafV2Policy, run v2CensusRun) QueuedJobTarget {
+	return QueuedJobTarget{Repository: p.Repository, RepositoryID: p.RepositoryID, WorkflowID: p.WorkflowID, WorkflowPath: p.Path, Ref: p.Ref, Event: run.Event, HeadSHA: run.Head, RunID: run.RunID, Attempt: run.Attempt, Labels: slices.Clone(p.BaseLabels)}
+}
+
 func (v *managedJobLeafV2Reader) census(ctx context.Context) ([]v2CensusRun, error) {
 	out := []v2CensusRun{}
 	seen := map[int64]bool{}
@@ -285,7 +362,7 @@ func (v *managedJobLeafV2Reader) census(ctx context.Context) ([]v2CensusRun, err
 		}
 		for _, row := range rows {
 			var run GitHubWorkflowRun
-			if json.Unmarshal(row, &run) != nil || run.ID <= 0 || run.RunAttempt <= 0 || seen[run.ID] || run.Status != status || run.Conclusion != "" || (run.Event != "push" && run.Event != "workflow_dispatch") || !isFullGitSHA(run.HeadSHA) || run.HeadSHA != strings.ToLower(run.HeadSHA) {
+			if json.Unmarshal(row, &run) != nil || run.ID <= 0 || run.RunAttempt <= 0 || seen[run.ID] || run.Status != status || run.Conclusion != "" || (run.Event != "push" && (v.compiled == nil || run.Event != "workflow_dispatch")) || !isFullGitSHA(run.HeadSHA) || run.HeadSHA != strings.ToLower(run.HeadSHA) {
 				return nil, ErrQueuedDemandUncertain
 			}
 			c := v2CensusRun{RunID: run.ID, Attempt: run.RunAttempt, Event: run.Event, Head: run.HeadSHA, Status: run.Status}
