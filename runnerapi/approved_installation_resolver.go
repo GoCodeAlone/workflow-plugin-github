@@ -107,7 +107,7 @@ func NewApprovedInstallationResolver(binding InstallationBinding, organization s
 		if err != nil {
 			return refuse()
 		}
-		credential.scope = &installationCredentialScope{repositoryIDs: slices.Clone(returned), actionsRead: perms["actions"] == "read" || perms["actions"] == "write", contentsRead: result.Permissions["contents"] == "read" || result.Permissions["contents"] == "write"}
+		credential.scope = &installationCredentialScope{repositoryIDs: slices.Clone(returned), actionsRead: perms["actions"] == "read" || perms["actions"] == "write", contentsRead: result.Permissions["contents"] == "read" || result.Permissions["contents"] == "write", runnersRead: result.Permissions["organization_self_hosted_runners"] == "read" || result.Permissions["organization_self_hosted_runners"] == "write"}
 		return credential, nil
 	}, nil
 }
