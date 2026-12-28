@@ -41,6 +41,7 @@ type InstallationCredential struct {
 type installationCredentialScope struct {
 	repositoryIDs []int64
 	actionsRead   bool
+	contentsRead  bool
 }
 
 func NewInstallationCredential(
