@@ -43,6 +43,7 @@ type installationCredentialScope struct {
 	actionsRead   bool
 	contentsRead  bool
 	runnersRead   bool
+	runnersWrite  bool
 }
 
 func NewInstallationCredential(
