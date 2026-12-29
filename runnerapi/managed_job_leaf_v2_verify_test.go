@@ -35,10 +35,10 @@ type v2VerifyFixtureCredential struct {
 	Expires                   time.Time
 }
 type v2VerifyFixtureResult struct {
-	Target                        QueuedJobTarget
-	RequestDigest, BlobID, SHA256 string
-	GroupID                       int64
-	ObservedAt                    time.Time
+	Target                                     QueuedJobTarget
+	RequestDigest, BlobID, SHA256, PolicyDigest string
+	GroupID                                    int64
+	ObservedAt                                 time.Time
 }
 
 func verifyV2Fixture(ctx context.Context, raw []byte, p v2VerifyFixturePolicy, c v2VerifyFixtureCredential, tr http.RoundTripper) (v2VerifyFixtureResult, error) {
@@ -50,7 +50,7 @@ func verifyV2Fixture(ctx context.Context, raw []byte, p v2VerifyFixturePolicy, c
 	if result.PolicyDigest == "" {
 		return v2VerifyFixtureResult{}, ErrQueuedDemandUncertain
 	}
-	return v2VerifyFixtureResult{Target: result.Target, RequestDigest: result.RequestDigest, BlobID: result.BlobID, SHA256: result.SHA256, GroupID: result.GroupID, ObservedAt: result.ObservedAt}, nil
+	return v2VerifyFixtureResult{Target: result.Target, RequestDigest: result.RequestDigest, BlobID: result.BlobID, SHA256: result.SHA256, PolicyDigest: result.PolicyDigest, GroupID: result.GroupID, ObservedAt: result.ObservedAt}, nil
 }
 
 func TestManagedJobLeafV2VerifySourceAndCensus(t *testing.T) {
@@ -500,6 +500,9 @@ func TestManagedJobLeafV2VerifySourceAndCensus(t *testing.T) {
 						t.Errorf("two independently bracketed exact run inventories missing: %s", id)
 					}
 				}
+				t.Run("pure-policy-projection", func(t *testing.T) {
+					assertV2PolicyProjection(t, ManagedJobLeafV2Policy(policy), got.PolicyDigest)
+				})
 				return
 			}
 			if err == nil || !reflect.DeepEqual(got, v2VerifyFixtureResult{}) {

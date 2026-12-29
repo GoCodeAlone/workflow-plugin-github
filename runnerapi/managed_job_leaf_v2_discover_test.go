@@ -528,6 +528,11 @@ func TestManagedJobLeafV2DiscoverOrdinaryMain(t *testing.T) {
 			for _, phase := range phases {
 				assertComplete(phase)
 			}
+			if tc.positive {
+				t.Run("pure-policy-projection", func(t *testing.T) {
+					assertV2PolicyProjection(t, p, got.PolicyDigest)
+				})
+			}
 
 		})
 	}
