@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/google/go-github/v69/github"
 
@@ -23,8 +24,9 @@ import (
 //	auto_merge:  false
 //	token:       "${GITHUB_TOKEN}"
 type deploymentCreateStep struct {
-	name   string
-	config deploymentCreateConfig
+	name      string
+	config    deploymentCreateConfig
+	newClient func(string) *SDKClient
 }
 
 type deploymentCreateConfig struct {
@@ -52,14 +54,14 @@ func newDeploymentCreateStep(name string, raw map[string]any) (*deploymentCreate
 		cfg.Ref = "main"
 	}
 	cfg.Environment, _ = raw["environment"].(string)
-	if cfg.Environment == "" {
-		cfg.Environment = "production"
+	if strings.TrimSpace(cfg.Environment) == "" {
+		return nil, fmt.Errorf("step.gh_deployment_create %q: config.environment is required", name)
 	}
 	cfg.Description, _ = raw["description"].(string)
 	cfg.AutoMerge, _ = raw["auto_merge"].(bool)
 	cfg.Token, _ = raw["token"].(string)
 	cfg.Token = os.ExpandEnv(cfg.Token)
-	return &deploymentCreateStep{name: name, config: cfg}, nil
+	return &deploymentCreateStep{name: name, config: cfg, newClient: NewSDKClient}, nil
 }
 
 func (s *deploymentCreateStep) Execute(
@@ -77,10 +79,13 @@ func (s *deploymentCreateStep) Execute(
 	owner := resolveField(s.config.Owner, triggerData, stepOutputs, current)
 	repo := resolveField(s.config.Repo, triggerData, stepOutputs, current)
 	ref := resolveField(s.config.Ref, triggerData, stepOutputs, current)
-	env := resolveField(s.config.Environment, triggerData, stepOutputs, current)
+	env, ok := resolveDeploymentEnvironment(s.config.Environment, triggerData, stepOutputs, current)
+	if !ok {
+		return errorResult("deployment environment must resolve to an explicit nonempty string"), nil
+	}
 	desc := resolveField(s.config.Description, triggerData, stepOutputs, current)
 
-	client := NewSDKClient(token)
+	client := s.newClient(token)
 	dep, _, err := client.GH.Repositories.CreateDeployment(ctx, owner, repo, &github.DeploymentRequest{
 		Ref:              github.Ptr(ref),
 		Environment:      github.Ptr(env),
@@ -101,4 +106,37 @@ func (s *deploymentCreateStep) Execute(
 			"url":           dep.GetURL(),
 		},
 	}, nil
+}
+
+// resolveDeploymentEnvironment resolves the existing field references once from
+// their source expression. A missing, non-string, empty or still-templated value
+// cannot identify an environment. Never recursively interpret data as templates
+// or fall back to a provider's implicit target.
+func resolveDeploymentEnvironment(value string, triggerData map[string]any, stepOutputs map[string]map[string]any, current map[string]any) (string, bool) {
+	var out strings.Builder
+	for {
+		start := strings.Index(value, "{{")
+		if start < 0 {
+			out.WriteString(value)
+			break
+		}
+		out.WriteString(value[:start])
+		value = value[start+2:]
+		end := strings.Index(value, "}}")
+		if end < 0 {
+			return "", false
+		}
+		raw, found := lookupRef(strings.TrimSpace(value[:end]), triggerData, stepOutputs, current)
+		resolved, ok := raw.(string)
+		if !found || !ok || strings.TrimSpace(resolved) == "" {
+			return "", false
+		}
+		out.WriteString(resolved)
+		value = value[end+2:]
+	}
+	env := out.String()
+	if strings.TrimSpace(env) == "" || strings.Contains(env, "{{") || strings.Contains(env, "}}") {
+		return "", false
+	}
+	return env, true
 }
