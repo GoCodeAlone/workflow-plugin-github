@@ -81,7 +81,7 @@ func TestOwnerTrustedDarwinOwnedChild(t *testing.T) {
 			cmd := newChild(tc.role, marker)
 			got, err := runOwnerTrustedDarwinChild(ctx, cmd)
 			if !got.started || !got.exited || !got.groupEmpty || got.exitCode != tc.wantCode || (err != nil) != tc.wantErr || cmd.ProcessState == nil {
-				t.Fatalf("unexpected direct child observation: %+v, %v", got, err)
+				t.Fatalf("unexpected direct child observation: stage=%s started=%t exited=%t groupEmpty=%t exitCode=%d pending=%t error=%t", got.custodyStage, got.started, got.exited, got.groupEmpty, got.exitCode, got.pending != nil, err != nil)
 			}
 		})
 	}
@@ -324,7 +324,7 @@ func TestOwnerTrustedDarwinRetainedChild(t *testing.T) {
 			// no substitution, new child, retry or arbitrary process signal.
 			clean, _ := l.reconcile(context.Background())
 			if !clean.started || !clean.exited || !clean.groupEmpty || clean.pending != nil || l.pending != nil || cmd.ProcessState == nil {
-				t.Fatal("exact quarantined child not independently reaped")
+				t.Fatalf("exact quarantined child not independently reaped: stage=%s", clean.custodyStage)
 			}
 			if again, err := l.run(context.Background(), []byte("{}")); err == nil || again.started {
 				t.Fatal("quarantine recovery rearmed the one-use listener")
@@ -363,7 +363,7 @@ func TestOwnerTrustedDarwinUnconfirmedWait(t *testing.T) {
 	cancel()
 	if err == nil || !got.started || !got.exited || got.groupEmpty || got.pending == nil ||
 		!got.pending.waitInvoked || cmd.ProcessState != nil || waitCalls != 1 || got.exitCode != -1 {
-		t.Fatal("uncertain Wait was released or reported as settled")
+		t.Fatalf("uncertain Wait was released or reported as settled: stage=%s", got.custodyStage)
 	}
 	observations := 0
 	again := ownerTrustedDarwinObservations{
@@ -383,4 +383,50 @@ func TestOwnerTrustedDarwinUnconfirmedWait(t *testing.T) {
 	if err == nil || clean.pending != got.pending || l.pending != got.pending || clean.groupEmpty {
 		t.Fatal("listener discarded terminal-unconfirmed custody")
 	}
+}
+
+func TestOwnerTrustedDarwinLeaderObservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	witness := &unix.KinfoProc{}
+	witness.Proc.P_starttime.Sec = 1
+	t.Run("missing_then_exact", func(t *testing.T) {
+		calls := 0
+		got, ok := ownerTrustedDarwinObserveLeader(ctx, 123, witness, func(int) (*unix.KinfoProc, bool) {
+			calls++
+			if calls == 1 {
+				return nil, false
+			}
+			return witness, true
+		})
+		if !ok || got != witness || calls != 2 {
+			t.Fatal("transient missing observation did not recover exact witness")
+		}
+	})
+	t.Run("known_mismatch_not_retried", func(t *testing.T) {
+		for _, accepted := range []bool{false, true} {
+			calls := 0
+			foreign := *witness
+			foreign.Proc.P_starttime.Sec++
+			_, ok := ownerTrustedDarwinObserveLeader(ctx, 123, witness, func(int) (*unix.KinfoProc, bool) {
+				calls++
+				return &foreign, accepted
+			})
+			if ok || calls != 1 {
+				t.Fatal("known mismatch retried or accepted")
+			}
+		}
+	})
+	t.Run("missing_bounded_refusal", func(t *testing.T) {
+		bound, stop := context.WithTimeout(ctx, 70*time.Millisecond)
+		defer stop()
+		calls := 0
+		_, ok := ownerTrustedDarwinObserveLeader(bound, 123, witness, func(int) (*unix.KinfoProc, bool) {
+			calls++
+			return nil, false
+		})
+		if ok || calls == 0 || bound.Err() == nil {
+			t.Fatal("missing observation accepted or refused without bounded observation")
+		}
+	})
 }

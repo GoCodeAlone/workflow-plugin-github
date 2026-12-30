@@ -212,7 +212,15 @@ func TestOwnerTrustedDarwinOfficialArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, attempt := nativeRunnerTestRoots(t)
-	observeOwnerTrustedDarwinRefusal(t, ownerTrustedDarwinFixtureEntryArgs(archive, attempt), prepareOwnerTrustedDarwinPackageListener, false)
+	prepare := func(ctx context.Context, archive, attempt, trustedPath, componentRef, componentDigest string) (*ownerTrustedDarwinListener, error) {
+		listener, err := prepareOwnerTrustedDarwinPackageListener(ctx, archive, attempt, trustedPath, componentRef, componentDigest)
+		if err != nil {
+			// The package helper's errors contain only fixed internal stages.
+			t.Logf("official native preparation: %v", err)
+		}
+		return listener, err
+	}
+	observeOwnerTrustedDarwinRefusal(t, ownerTrustedDarwinFixtureEntryArgs(archive, attempt), prepare, false)
 	for _, name := range []string{"runner", "home", "temp"} {
 		if !ownerTrustedDarwinDirectory(filepath.Join(attempt, name)) {
 			t.Fatal("official prepared directory custody changed")

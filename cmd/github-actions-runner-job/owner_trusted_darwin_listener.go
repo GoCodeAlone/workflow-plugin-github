@@ -29,6 +29,7 @@ type ownerTrustedDarwinProcessResult struct {
 	started, exited, groupEmpty bool
 	probe                       bool
 	exitCode                    int
+	custodyStage                string
 	pending                     *ownerTrustedDarwinPendingChild
 }
 
@@ -196,6 +197,7 @@ func runOwnerTrustedDarwinChildObserved(ctx context.Context, cmd *exec.Cmd, star
 		// Without a witness, do not target a group. The direct still-owned
 		// child alone may be terminated. Retain custody; do not reap/forget it.
 		_ = cmd.Process.Kill()
+		result.custodyStage = "initial_identity"
 		return result, errOwnerTrustedDarwinProcess
 	}
 	pending.witness = witness
@@ -204,6 +206,9 @@ func runOwnerTrustedDarwinChildObserved(ctx context.Context, cmd *exec.Cmd, star
 	defer stop()
 	result, err := pending.settle(cleanup, obs)
 	if !normalExit || ctx.Err() != nil || err != nil {
+		if result.custodyStage == "" && !normalExit {
+			result.custodyStage = "normal_exit_unconfirmed"
+		}
 		return result, errOwnerTrustedDarwinProcess
 	}
 	return result, nil
@@ -225,12 +230,17 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 		return result, errOwnerTrustedDarwinProcess
 	}
 	pid := p.cmd.Process.Pid
-	current, confirmed := obs.leader(pid)
+	current, confirmed := ownerTrustedDarwinObserveLeader(ctx, pid, p.witness, obs.leader)
 	if confirmed && p.witness == nil {
 		p.witness = current
 	}
-	groupOK := confirmed && p.witness != nil && current.Proc.P_starttime == p.witness.Proc.P_starttime && obs.group(pid, false)
-	if !groupOK {
+	if !confirmed || p.witness == nil || current.Proc.P_starttime != p.witness.Proc.P_starttime {
+		result.custodyStage = "pre_signal_identity"
+		_ = p.cmd.Process.Kill()
+		return result, errOwnerTrustedDarwinProcess
+	}
+	if !obs.group(pid, false) || ctx.Err() != nil {
+		result.custodyStage = "pre_signal_group"
 		_ = p.cmd.Process.Kill()
 		return result, errOwnerTrustedDarwinProcess
 	}
@@ -238,10 +248,12 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 	// Cooperating owner scope only; never signal a recycled group after Wait.
 	err := unix.Kill(-pid, unix.SIGKILL)
 	if err != nil && !errors.Is(err, unix.ESRCH) {
+		result.custodyStage = "group_signal"
 		_ = p.cmd.Process.Kill()
 		return result, errOwnerTrustedDarwinProcess
 	}
 	if !ownerTrustedDarwinWaitExit(ctx, pid, p.witness, obs.leader) {
+		result.custodyStage = "terminal_identity"
 		return result, errOwnerTrustedDarwinProcess
 	}
 	result.exited = true
@@ -256,6 +268,7 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 		}
 	}
 	if !result.groupEmpty {
+		result.custodyStage = "terminal_group"
 		// Even an exited leader remains unreaped while group custody is
 		// uncertain. Do not manufacture cleanup or free its numeric identity.
 		return result, errOwnerTrustedDarwinProcess
@@ -268,6 +281,7 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 	p.waitInvoked = true
 	waitErr := obs.wait(p.cmd)
 	if p.cmd.ProcessState == nil {
+		result.custodyStage = "wait_state"
 		result.groupEmpty = false
 		result.exitCode = -1
 		return result, errOwnerTrustedDarwinProcess
@@ -285,12 +299,41 @@ func ownerTrustedDarwinLeader(pid int) (*unix.KinfoProc, bool) {
 		return nil, false
 	}
 	p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil || p.Proc.P_pid != int32(pid) || p.Eproc.Ppid != int32(os.Getpid()) ||
-		p.Eproc.Pgid != int32(pid) || p.Eproc.Ucred.Uid != uint32(os.Geteuid()) ||
-		p.Proc.P_starttime.Sec <= 0 {
+	if err != nil || p == nil {
 		return nil, false
 	}
+	if p.Proc.P_pid != int32(pid) || p.Eproc.Ppid != int32(os.Getpid()) ||
+		p.Eproc.Pgid != int32(pid) || p.Eproc.Ucred.Uid != uint32(os.Geteuid()) ||
+		p.Proc.P_starttime.Sec <= 0 {
+		return p, false
+	}
 	return p, true
+}
+
+// A scoped kernel census may temporarily omit an exact still-unreaped child
+// during its live-to-zombie transition. Retry missing observations only, with
+// the original outer deadline and a separate short consecutive-missing cap.
+// A known identity mismatch is not transient and never authorizes a signal.
+func ownerTrustedDarwinObserveLeader(ctx context.Context, pid int, witness *unix.KinfoProc, leader func(int) (*unix.KinfoProc, bool)) (*unix.KinfoProc, bool) {
+	missing, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	for missing.Err() == nil {
+		p, ok := leader(pid)
+		if missing.Err() != nil {
+			return nil, false
+		}
+		if p != nil {
+			if !ok || (witness != nil && p.Proc.P_starttime != witness.Proc.P_starttime) {
+				return nil, false
+			}
+			return p, true
+		}
+		select {
+		case <-missing.Done():
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return nil, false
 }
 
 func ownerTrustedDarwinWaitExit(ctx context.Context, pid int, witness *unix.KinfoProc, leader func(int) (*unix.KinfoProc, bool)) bool {
@@ -298,8 +341,8 @@ func ownerTrustedDarwinWaitExit(ctx context.Context, pid int, witness *unix.Kinf
 	// includes zombies. A missing observation is never interpreted as exit.
 	const zombie = 5
 	for ctx.Err() == nil {
-		p, ok := leader(pid)
-		if !ok || p.Proc.P_starttime != witness.Proc.P_starttime {
+		p, ok := ownerTrustedDarwinObserveLeader(ctx, pid, witness, leader)
+		if !ok {
 			return false
 		}
 		if p.Proc.P_stat == zombie {
