@@ -3,20 +3,93 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Separately approved postpublication effect
+        required: true
+        type: choice
+        options:
+          - image
+          - registry
+      expected_source_sha:
+        description: Independently approved exact signed release source
+        required: true
+        type: string
+      expected_release_id:
+        description: Independently approved immutable published release ID
+        required: true
+        type: string
+      expected_darwin_archive_sha256:
+        description: Independently verified Darwin ARM64 archive SHA256
+        required: true
+        type: string
+      expected_linux_archive_sha256:
+        description: Independently verified Linux AMD64 archive SHA256
+        required: true
+        type: string
+      expected_image_digest:
+        description: Independently verified OCI index digest (registry operation only)
+        required: false
+        type: string
+concurrency:
+  group: github-plugin-release-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact signed stable release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-github
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA")
+          jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          jq -e --arg sha "$GITHUB_SHA" --arg tree "$tree" '.sha==$sha and .tree.sha==$tree and .verification.verified==true' <<< "$signed" >/dev/null
+          git diff --quiet HEAD --
+          git diff --cached --quiet HEAD --
+          flags=$(git ls-files -v)
+          mapfile -t flag_rows <<< "$flags"
+          for row in "${flag_rows[@]}"; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done
+          untracked=$(git ls-files --others)
+          test -z "$untracked"
+          render=".goreleaser-rendered-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e dist && ! -L dist && ! -e "$render" && ! -L "$render" ]]
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
           cache: false
+      - name: Verify exact Go compiler
+        run: test "$(go env GOVERSION)" = go1.27.4
       - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
           version: v0.96.2
@@ -26,22 +99,131 @@ jobs:
           install-dir: ${{ runner.temp }}/wfctl-bin
           token: ''
       - name: Validate plugin contract for publish (pre-build)
-        run: wfctl plugin validate-contract --for-publish --tag "${{ github.ref_name }}" .
-      - uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89 # v7.2.2
+        run: |
+          set -euo pipefail
+          test "$(type -t wfctl)" = file
+          test "$(type -P wfctl)" = "$RUNNER_TEMP/wfctl-bin/wfctl"
+          [[ -f "$RUNNER_TEMP/wfctl-bin/wfctl" && ! -L "$RUNNER_TEMP/wfctl-bin/wfctl" ]]
+          printf '%s  %s\n' ad4d84a3166be89f380428d7557ec8059a858a6c124ecf0cae474fec4ffda093 "$RUNNER_TEMP/wfctl-bin/wfctl" | sha256sum -c
+          wfctl plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" .
+      - name: Require fresh draft absence immediately before release build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet HEAD --
+          git diff --cached --quiet HEAD --
+          flags=$(git ls-files -v)
+          mapfile -t flag_rows <<< "$flags"
+          for row in "${flag_rows[@]}"; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done
+          untracked=$(git ls-files --others)
+          test -z "$untracked"
+          render=".goreleaser-rendered-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e dist && ! -L dist && ! -e "$render" && ! -L "$render" ]]
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          tree=$(git rev-parse 'HEAD^{tree}')
+          signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA")
+          jq -e --arg sha "$GITHUB_SHA" --arg tree "$tree" '.sha==$sha and .tree.sha==$tree and .verification.verified==true' <<< "$signed" >/dev/null
+          census=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          previous=$(jq -ce --arg tag "$GITHUB_REF_NAME" '
+            select(type=="array" and length>0 and all(.[];type=="array")) |
+            add | select(type=="array" and
+              all(.[];(.id|type=="number" and .>0 and .==floor and .<=9007199254740991) and (.tag_name|type=="string") and (.draft|type=="boolean")) and
+              ([.[].id]|unique|length)==length and all(.[];.tag_name!=$tag)) |
+            map(.id)|sort
+          ' <<< "$census")
+          if by_tag=$(gh api --method GET --include "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>/dev/null); then exit 1; fi
+          status=$(head -n 1 <<< "$by_tag")
+          [[ "$status" =~ ^HTTP/[0-9.]+\ 404($|[[:space:]]) ]] || exit 1
+          prior="$RUNNER_TEMP/github-prior-release-ids-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          [[ ! -e "$prior" && ! -L "$prior" ]]
+          (set -o noclobber; printf '%s\n' "$previous" > "$prior")
+      - id: goreleaser
+        uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89 # v7.2.2
         with:
           distribution: goreleaser
-          version: '~> v2'
+          version: 'v2.20.7'
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOPRIVATE: github.com/GoCodeAlone/*
           GONOSUMCHECK: github.com/GoCodeAlone/*
           GORELEASER_RENDER_DIR: .goreleaser-rendered-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clean rendered release manifests
-        if: always()
-        env:
-          GORELEASER_RENDER_DIR: .goreleaser-rendered-${{ github.run_id }}-${{ github.run_attempt }}
-        run: rm -rf "${GORELEASER_RENDER_DIR}"
+      - name: Seal exact local release archive and rendered contract custody
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet HEAD --
+          git diff --cached --quiet HEAD --
+          render=".goreleaser-rendered-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ -d dist && ! -L dist && -d "$render" && ! -L "$render" ]]
+          checkout=$(pwd -P)
+          test "$(realpath -- dist)" = "$checkout/dist"
+          test "$(realpath -- "$render")" = "$checkout/$render"
+          flags=$(git ls-files -v)
+          mapfile -t flag_rows <<< "$flags"
+          for row in "${flag_rows[@]}"; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done
+          untracked=$(git ls-files --others)
+          mapfile -t untracked_rows <<< "$untracked"
+          for row in "${untracked_rows[@]}"; do
+            [[ -z "$row" || "$row" =~ ^[A-Za-z0-9._/-]+$ ]] || exit 1
+            case "$row" in ""|dist/*|"$render"/*) ;; *) exit 1 ;; esac
+          done
+          unexpected=$(find dist "$render" ! -type d ! -type f -print)
+          test -z "$unexpected"
+          linked=$(find dist "$render" -type f ! -links 1 -print)
+          test -z "$linked"
+          files=("$render/plugin.json" "$render/contracts/github-runner-provider.json" "$render/contracts/github-runner-approved-dispatch.json" "$render/contracts/github-runner-managed-attach.json" dist/artifacts.json dist/checksums.txt)
+          for family in github workflow-plugin-github; do
+            for os in darwin linux windows; do
+              for arch in amd64 arm64; do files+=("dist/$family-$os-$arch.tar.gz"); done
+            done
+          done
+          test "${#files[@]}" = 18
+          for file in "${files[@]}"; do
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
+            test "$(realpath -- "$file")" = "$checkout/$file"
+            test "$(wc -c < "$file")" -le 268435456
+          done
+          expected_manifest=$(mktemp "$RUNNER_TEMP/github-manifest.XXXXXX")
+          trap 'rm -f -- "$expected_manifest"' EXIT
+          git show HEAD:plugin.json | sed -e 's/"version": ".*"/"version": "'"${GITHUB_REF_NAME#v}"'"/' -e 's|/download/v[^/]*/|/download/'"$GITHUB_REF_NAME"'/|g' > "$expected_manifest"
+          cmp -s "$expected_manifest" "$render/plugin.json"
+          for contract in github-runner-provider github-runner-approved-dispatch github-runner-managed-attach; do
+            git show "HEAD:contracts/$contract.json" | sed -e 's/"version": "v.*"/"version": "'"$GITHUB_REF_NAME"'"/' > "$expected_manifest"
+            cmp -s "$expected_manifest" "$render/contracts/$contract.json"
+          done
+          for family in github workflow-plugin-github; do
+            for os in darwin linux windows; do
+              for arch in amd64 arm64; do
+                archive="dist/$family-$os-$arch.tar.gz"
+                names=$(tar --gzip --list --quoting-style=escape --file "$archive")
+                metadata=$(tar --gzip --list --verbose --quoting-style=escape --file "$archive")
+                mapfile -t records <<< "$metadata"
+                for record in "${records[@]}"; do [[ "$record" == -* ]] || exit 1; done
+                test "$(grep -Fxc plugin.json <<< "$names")" = 1
+                expected=$(sha256sum "$render/plugin.json")
+                archived=$(tar --gzip --extract --to-stdout --file "$archive" -- plugin.json | sha256sum)
+                test "${expected%% *}" = "${archived%% *}"
+                if [[ "$family" == workflow-plugin-github ]]; then
+                  for contract in github-runner-provider github-runner-approved-dispatch github-runner-managed-attach; do
+                    member="contracts/$contract.json"
+                    test "$(grep -Fxc "$member" <<< "$names")" = 1
+                    expected=$(sha256sum "$render/$member")
+                    archived=$(tar --gzip --extract --to-stdout --file "$archive" -- "$member" | sha256sum)
+                    test "${expected%% *}" = "${archived%% *}"
+                  done
+                fi
+              done
+            done
+          done
+          custody="$RUNNER_TEMP/github-built-custody-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.sha256"
+          [[ ! -e "$custody" && ! -L "$custody" ]]
+          (set -o noclobber; sha256sum -- "${files[@]}" > "$custody")
       - name: Verify shipped plugin.json carries tag (post-build)
         run: |
           set -euo pipefail
@@ -58,9 +240,9 @@ jobs:
           test ! -L "${archive}"
           test "$(realpath -e -- "${archive}")" = "$(pwd -P)/${archive}"
           GOWORK=off go run ./.github/scripts/verify-release-archive.go linux "${archive}"
-          release_dir="${RUNNER_TEMP}/workflow-plugin-github-release-verify"
-          rm -rf "${release_dir}"
-          mkdir -p "${release_dir}"
+          release_dir="$RUNNER_TEMP/workflow-plugin-github-release-verify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e "$release_dir" && ! -L "$release_dir" ]]
+          mkdir -m 700 "$release_dir"
           tar -xzf "${archive}" -C "${release_dir}"
           test -f "${release_dir}/plugin.json"
           test ! -L "${release_dir}/plugin.json"
@@ -97,7 +279,7 @@ jobs:
           test ! -L "$BIN"
           test -r "$BIN"
           test -x "$BIN"
-          release_dir="${RUNNER_TEMP}/workflow-plugin-github-release-verify"
+          release_dir="$RUNNER_TEMP/workflow-plugin-github-release-verify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           test -f "$release_dir/plugin.json"
           test ! -L "$release_dir/plugin.json"
           test -f "$release_dir/workflow-plugin-github"
@@ -116,17 +298,259 @@ jobs:
           test ! -L "$archive"
           test "$(realpath -e -- "$archive")" = "$(pwd -P)/$archive"
           GOWORK=off go run ./.github/scripts/verify-release-archive.go darwin-arm64 "$archive" "$source"
-      - name: Publish release (was draft during asset upload)
+      - name: Capture exact draft asset custody
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit ${{ github.ref_name }} --draft=false --repo ${{ github.repository }}
-
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME"
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_REF" == "refs/tags/$GITHUB_REF_NAME" ]]
+          names=(checksums.txt)
+          for family in github workflow-plugin-github; do
+            for os in darwin linux windows; do
+              for arch in amd64 arm64; do names+=("$family-$os-$arch.tar.gz"); done
+            done
+          done
+          expected=$(
+            for name in "${names[@]}"; do
+              file="dist/$name"
+              [[ -f "$file" && -s "$file" && ! -L "$file" ]] || exit 1
+              test "$(realpath -- "$file")" = "$(pwd -P)/$file" || exit 1
+              size=$(wc -c < "$file") || exit 1
+              hash=$(sha256sum "$file") || exit 1
+              hash=${hash%% *}
+              [[ "$size" =~ ^[1-9][0-9]*$ && "$hash" =~ ^[0-9a-f]{64}$ ]] || exit 1
+              test "$size" -le 268435456 || exit 1
+              if [[ "$name" != checksums.txt ]]; then grep -Fxq "$hash  $name" dist/checksums.txt || exit 1; fi
+              jq -cn --arg name "$name" --arg digest "sha256:$hash" --argjson size "$size" '{name:$name,digest:$digest,size:$size}' || exit 1
+            done | jq -cs 'sort_by(.name)'
+          )
+          mapfile -t records < dist/checksums.txt
+          test "${#records[@]}" = 12
+          test "$(wc -l < dist/checksums.txt)" = 12
+          test "$(jq length <<< "$expected")" = 13
+          jq -e '([.[].size]|add)<=2147483648' <<< "$expected" >/dev/null
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          prior="$RUNNER_TEMP/github-prior-release-ids-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          [[ -f "$prior" && ! -L "$prior" ]]
+          previous=$(cat -- "$prior")
+          jq -e 'type=="array" and (unique|length)==length and all(.[];type=="number" and .>0 and .==floor and .<=9007199254740991)' <<< "$previous" >/dev/null
+          census=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          draft=$(jq -ce --arg tag "$GITHUB_REF_NAME" --argjson previous "$previous" '
+            select(type=="array" and length>0 and all(.[];type=="array")) |
+            add | select(type=="array" and
+              all(.[];(.id|type=="number" and .>0 and .==floor and .<=9007199254740991) and (.tag_name|type=="string") and (.draft|type=="boolean")) and
+              ([.[].id]|unique|length)==length) |
+            select((map(.id)|sort)==(($previous+[.[]|select(.tag_name==$tag)|.id])|sort)) |
+            map(select(.tag_name==$tag)) | select(length==1) | .[0] |
+            select(.draft==true and .prerelease==false and .immutable==false and
+              (.id as $id|$previous|index($id)==null))
+          ' <<< "$census")
+          draft_id=$(jq -er '.id' <<< "$draft")
+          by_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$draft_id")
+          assets=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$draft_id/assets?per_page=100&page=1")
+          projected=$(jq -ce --argjson expected "$expected" '
+            select(type=="array" and length==13 and ([.[].id]|unique|length)==13 and
+              all(.[]; .state=="uploaded" and (.id|type=="number" and .>0 and .==floor and .<=9007199254740991))) |
+            sort_by(.name)|select(map({name,size,digest})==$expected)|map({id,name,size,digest,state})
+          ' <<< "$assets")
+          for metadata in "$draft" "$by_id"; do
+            jq -e --argjson id "$draft_id" --arg tag "$GITHUB_REF_NAME" --argjson actual "$projected" '
+              .id==$id and .tag_name==$tag and .draft==true and .prerelease==false and .immutable==false and
+              (.assets|sort_by(.name)|map({id,name,size,digest,state}))==$actual
+            ' <<< "$metadata" >/dev/null
+          done
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          tree=$(git rev-parse 'HEAD^{tree}')
+          signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA")
+          jq -e --arg sha "$GITHUB_SHA" --arg tree "$tree" '.sha==$sha and .tree.sha==$tree and .verification.verified==true' <<< "$signed" >/dev/null
+          git diff --quiet HEAD --
+          git diff --cached --quiet HEAD --
+          flags=$(git ls-files -v)
+          mapfile -t flag_rows <<< "$flags"
+          for row in "${flag_rows[@]}"; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done
+          render=".goreleaser-rendered-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ -d dist && ! -L dist && -d "$render" && ! -L "$render" ]]
+          checkout=$(pwd -P)
+          test "$(realpath -- dist)" = "$checkout/dist"
+          test "$(realpath -- "$render")" = "$checkout/$render"
+          untracked=$(git ls-files --others)
+          mapfile -t untracked_rows <<< "$untracked"
+          for row in "${untracked_rows[@]}"; do
+            [[ -z "$row" || "$row" =~ ^[A-Za-z0-9._/-]+$ ]] || exit 1
+            case "$row" in ""|dist/*|"$render"/*) ;; *) exit 1 ;; esac
+          done
+          unexpected=$(find dist "$render" ! -type d ! -type f -print)
+          test -z "$unexpected"
+          linked=$(find dist "$render" -type f ! -links 1 -print)
+          test -z "$linked"
+          custody="$RUNNER_TEMP/github-built-custody-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.sha256"
+          [[ -f "$custody" && ! -L "$custody" ]]
+          test "$(wc -l < "$custody")" = 18
+          sha256sum --strict --check "$custody"
+          expected_manifest=$(mktemp "$RUNNER_TEMP/github-final-manifest.XXXXXX")
+          trap 'rm -f -- "$expected_manifest"' EXIT
+          git show HEAD:plugin.json | sed -e 's/"version": ".*"/"version": "'"${GITHUB_REF_NAME#v}"'"/' -e 's|/download/v[^/]*/|/download/'"$GITHUB_REF_NAME"'/|g' > "$expected_manifest"
+          cmp -s "$expected_manifest" "$render/plugin.json"
+          workflow_blob=$(git hash-object --no-filters .github/workflows/release.yml)
+          receipt_dir="$RUNNER_TEMP/github-draft-receipt-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e "$receipt_dir" && ! -L "$receipt_dir" ]]
+          mkdir -m 700 "$receipt_dir"
+          jq -cn --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" --arg tree "$tree" --arg workflow_blob "$workflow_blob" --arg workflow_ref "$WORKFLOW_REF" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson draft_id "$draft_id" --argjson assets "$projected" '{schema:"github-plugin-draft-custody.v1",repository:$repo,tag:$tag,commit:$commit,tree:$tree,workflow_blob:$workflow_blob,workflow_ref:$workflow_ref,run:$run,attempt:$attempt,draft_id:$draft_id,assets:$assets}' > "$receipt_dir/receipt.json"
+          cp -- dist/checksums.txt "$receipt_dir/checksums.txt"
+      - name: Upload exact draft custody receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: github-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/github-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Clean rendered release manifests
+        if: always() && steps.goreleaser.outcome != 'skipped'
+        env:
+          GORELEASER_RENDER_DIR: .goreleaser-rendered-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$GORELEASER_RENDER_DIR" = ".goreleaser-rendered-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ -e "$GORELEASER_RENDER_DIR" || -L "$GORELEASER_RENDER_DIR" ]]; then
+            [[ -d "$GORELEASER_RENDER_DIR" && ! -L "$GORELEASER_RENDER_DIR" ]]
+            test "$(realpath -- "$GORELEASER_RENDER_DIR")" = "$(pwd -P)/$GORELEASER_RENDER_DIR"
+            rm -rf -- "$GORELEASER_RENDER_DIR"
+          fi
+  postpublish-verify-release:
+    name: Verify independently approved immutable published release
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GoCodeAlone/workflow-plugin-github'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.96.2
+          expected-sha256: ad4d84a3166be89f380428d7557ec8059a858a6c124ecf0cae474fec4ffda093
+          use-cache: 'false'
+          skip-update: true
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          token: ''
+      - name: Verify exact signed published source and required archive bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          EXPECTED_RELEASE_ID: ${{ inputs.expected_release_id }}
+          EXPECTED_DARWIN_SHA: ${{ inputs.expected_darwin_archive_sha256 }}
+          EXPECTED_LINUX_SHA: ${{ inputs.expected_linux_archive_sha256 }}
+          EXPECTED_IMAGE_DIGEST: ${{ inputs.expected_image_digest }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-github
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_DARWIN_SHA" =~ ^[0-9a-f]{64}$ && "$EXPECTED_LINUX_SHA" =~ ^[0-9a-f]{64}$ ]]
+          case "$OPERATION" in
+            image) test -z "$EXPECTED_IMAGE_DIGEST" ;;
+            registry) [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ;;
+            *) exit 1 ;;
+          esac
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA"
+          test "$WORKFLOW_SHA" = "$EXPECTED_SOURCE_SHA"
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(go env GOVERSION)" = go1.27.4
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/commits/$EXPECTED_SOURCE_SHA")
+          tree=$(git rev-parse 'HEAD^{tree}')
+          jq -e --arg sha "$EXPECTED_SOURCE_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$EXPECTED_SOURCE_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          jq -e --arg sha "$EXPECTED_SOURCE_SHA" --arg tree "$tree" '.sha==$sha and .tree.sha==$tree and .verification.verified==true' <<< "$signed" >/dev/null
+          by_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$EXPECTED_RELEASE_ID")
+          by_tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+          assets=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$EXPECTED_RELEASE_ID/assets?per_page=100&page=1")
+          expected_names=(checksums.txt)
+          for family in github workflow-plugin-github; do
+            for os in darwin linux windows; do
+              for arch in amd64 arm64; do expected_names+=("$family-$os-$arch.tar.gz"); done
+            done
+          done
+          names_json=$(printf '%s\n' "${expected_names[@]}" | jq -Rsc 'split("\n")|map(select(length>0))|sort')
+          projected=$(jq -ce --argjson names "$names_json" '
+            select(type=="array" and length==13 and ([.[].id]|unique|length)==13 and
+              all(.[]; .state=="uploaded" and (.id|type=="number" and .>0 and .==floor and .<=9007199254740991) and
+                (.size|type=="number" and .>0 and .<=268435456 and .==floor) and (.digest|test("^sha256:[0-9a-f]{64}$")))) |
+            sort_by(.name) | select(map(.name)==$names) | map({id,name,size,digest,state})
+          ' <<< "$assets")
+          for metadata in "$by_id" "$by_tag"; do
+            jq -e --arg id "$EXPECTED_RELEASE_ID" --arg tag "$GITHUB_REF_NAME" --argjson actual "$projected" '
+              (.id|tostring)==$id and .tag_name==$tag and .draft==false and .prerelease==false and .immutable==true and
+              (.assets|sort_by(.name)|map({id,name,size,digest,state}))==$actual
+            ' <<< "$metadata" >/dev/null
+          done
+          darwin=workflow-plugin-github-darwin-arm64.tar.gz
+          linux=workflow-plugin-github-linux-amd64.tar.gz
+          jq -e --arg darwin "$darwin" --arg linux "$linux" --arg darwin_sha "sha256:$EXPECTED_DARWIN_SHA" --arg linux_sha "sha256:$EXPECTED_LINUX_SHA" '
+            any(.[]; .name==$darwin and .digest==$darwin_sha) and any(.[]; .name==$linux and .digest==$linux_sha)
+          ' <<< "$projected" >/dev/null
+          scratch=$(mktemp -d "$RUNNER_TEMP/github-postpublish.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern checksums.txt --pattern "$darwin" --pattern "$linux" --dir "$scratch"
+          actual_names=$(find "$scratch" -mindepth 1 -maxdepth 1 -type f -printf "%f\n" | sort)
+          test "$actual_names" = "$(printf '%s\n' checksums.txt "$darwin" "$linux" | sort)"
+          test -z "$(find "$scratch" -mindepth 1 -maxdepth 1 ! -type f -print)"
+          for name in checksums.txt "$darwin" "$linux"; do
+            file="$scratch/$name"
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
+            test "$(realpath -- "$file")" = "$scratch/$name"
+            size=$(jq -er --arg name "$name" '.[]|select(.name==$name)|.size' <<< "$projected")
+            digest=$(jq -er --arg name "$name" '.[]|select(.name==$name)|.digest' <<< "$projected")
+            test "$(wc -c < "$file")" = "$size"
+            printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum -c
+          done
+          test "$(wc -l < "$scratch/checksums.txt")" = 12
+          grep -Fxq "$EXPECTED_DARWIN_SHA  $darwin" "$scratch/checksums.txt"
+          grep -Fxq "$EXPECTED_LINUX_SHA  $linux" "$scratch/checksums.txt"
+          GOWORK=off go run -mod=readonly ./.github/scripts/verify-release-archive.go darwin-arm64 "$scratch/$darwin" "$EXPECTED_SOURCE_SHA"
+          GOWORK=off go run -mod=readonly ./.github/scripts/verify-release-archive.go linux "$scratch/$linux"
+          mkdir -m 700 "$scratch/linux"
+          tar -xzf "$scratch/$linux" -C "$scratch/linux"
+          test "$(type -t wfctl)" = file
+          test "$(type -P wfctl)" = "$RUNNER_TEMP/wfctl-bin/wfctl"
+          printf '%s  %s\n' ad4d84a3166be89f380428d7557ec8059a858a6c124ecf0cae474fec4ffda093 "$RUNNER_TEMP/wfctl-bin/wfctl" | sha256sum -c
+          wfctl plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" --release-dir "$scratch/linux" .
+          wfctl plugin verify-capabilities --binary "$scratch/linux/workflow-plugin-github" "$scratch/linux"
   publish-runner-job-image:
     name: Publish runner-job image
     runs-on: ubuntu-latest
-    needs: release
+    timeout-minutes: 30
+    needs: [release, postpublish-verify-release]
     if: >-
-      !github.event.deleted
+      always()
+      && github.event_name == 'workflow_dispatch'
+      && inputs.operation == 'image'
+      && needs.release.result == 'skipped'
+      && needs.postpublish-verify-release.result == 'success'
       && !contains(github.ref_name, '-')
       && github.repository == 'GoCodeAlone/workflow-plugin-github'
     permissions:
@@ -136,6 +560,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
@@ -147,6 +572,7 @@ jobs:
           GONOSUMCHECK: github.com/GoCodeAlone/*
         run: |
           set -euo pipefail
+          test "$(go env GOVERSION)" = go1.27.4
           mkdir -p dist
           GOOS=linux GOARCH=amd64 go build -o dist/github-actions-runner-job-linux-amd64 ./cmd/github-actions-runner-job
           GOOS=linux GOARCH=arm64 go build -o dist/github-actions-runner-job-linux-arm64 ./cmd/github-actions-runner-job
@@ -156,26 +582,120 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
-      - uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+      - name: Require unused exact image version immediately before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RELEASE_ID: ${{ inputs.expected_release_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$EXPECTED_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          published=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$EXPECTED_RELEASE_ID")
+          jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          jq -e --arg id "$EXPECTED_RELEASE_ID" --arg tag "$GITHUB_REF_NAME" '(.id|tostring)==$id and .tag_name==$tag and .draft==false and .prerelease==false and .immutable==true' <<< "$published" >/dev/null
+          census=$(gh api --method GET --paginate --slurp "orgs/GoCodeAlone/packages/container/workflow-plugin-github%2Fgithub-actions-runner-job/versions?per_page=100")
+          jq -e --arg version "$GITHUB_REF_NAME" '
+            select(type=="array" and length>0 and all(.[];type=="array")) | add |
+            select(type=="array" and ([.[].id]|unique|length)==length and all(.[];(.id|type=="number" and .>0 and .==floor) and (.metadata.container.tags|type=="array" and all(.[];type=="string")))) |
+            all(.[];(.metadata.container.tags|index($version)==null))
+          ' <<< "$census" >/dev/null
+      - id: image-publish
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
           context: .
           file: cmd/github-actions-runner-job/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/GoCodeAlone/workflow-plugin-github
           tags: |
             ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job:${{ github.ref_name }}
 
+      - name: Verify exact published version-only image index
+        env:
+          EXPECTED_IMAGE_DIGEST: ${{ steps.image-publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image=ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job
+          manifest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}')
+          jq -e --arg digest "$EXPECTED_IMAGE_DIGEST" '
+            .digest==$digest and .schemaVersion==2 and
+            (.mediaType=="application/vnd.oci.image.index.v1+json" or .mediaType=="application/vnd.docker.distribution.manifest.list.v2+json") and
+            ([.manifests[]|select(.platform.os=="linux")|.platform.architecture]|sort)==["amd64","arm64"] and
+            ([.manifests[].digest]|unique|length)==(.manifests|length) and
+            all(.manifests[];(.digest|test("^sha256:[0-9a-f]{64}$")) and
+              ((.platform.os=="linux" and (.platform.architecture=="amd64" or .platform.architecture=="arm64")) or
+               (.platform.os=="unknown" and .platform.architecture=="unknown" and .annotations["vnd.docker.reference.type"]=="attestation-manifest")))
+          ' <<< "$manifest" >/dev/null
+          for arch in amd64 arm64; do
+            child=$(jq -er --arg arch "$arch" '.manifests[]|select(.platform.os=="linux" and .platform.architecture==$arch)|.digest' <<< "$manifest")
+            config=$(docker buildx imagetools inspect "$image@$child" --format '{{json .Image}}')
+            jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" '.os=="linux" and .architecture==$arch and .config.Labels["org.opencontainers.image.revision"]==$sha and .config.Labels["org.opencontainers.image.source"]=="https://github.com/GoCodeAlone/workflow-plugin-github"' <<< "$config" >/dev/null
+          done
+          printf 'verified OCI index %s\n' "$EXPECTED_IMAGE_DIGEST"
   notify-workflow-registry:
     name: Notify workflow-registry
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
-    needs: publish-runner-job-image
+      packages: read
+    needs: [release, postpublish-verify-release, publish-runner-job-image]
     if: >-
-      !github.event.deleted
+      always()
+      && github.event_name == 'workflow_dispatch'
+      && inputs.operation == 'registry'
+      && needs.release.result == 'skipped'
+      && needs.postpublish-verify-release.result == 'success'
+      && needs.publish-runner-job-image.result == 'skipped'
       && !contains(github.ref_name, '-')
       && github.repository == 'GoCodeAlone/workflow-plugin-github'
     steps:
+      - uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - name: Recheck independently approved immutable source image digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RELEASE_ID: ${{ inputs.expected_release_id }}
+          EXPECTED_IMAGE_DIGEST: ${{ inputs.expected_image_digest }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          main=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+          tag=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          published=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$EXPECTED_RELEASE_ID")
+          jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' <<< "$main" >/dev/null
+          jq -e --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '.ref==$ref and .object.type=="commit" and .object.sha==$sha' <<< "$tag" >/dev/null
+          jq -e --arg id "$EXPECTED_RELEASE_ID" --arg tag "$GITHUB_REF_NAME" '(.id|tostring)==$id and .tag_name==$tag and .draft==false and .prerelease==false and .immutable==true' <<< "$published" >/dev/null
+          [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image=ghcr.io/gocodealone/workflow-plugin-github/github-actions-runner-job
+          manifest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}')
+          jq -e --arg digest "$EXPECTED_IMAGE_DIGEST" '
+            .digest==$digest and .schemaVersion==2 and
+            (.mediaType=="application/vnd.oci.image.index.v1+json" or .mediaType=="application/vnd.docker.distribution.manifest.list.v2+json") and
+            ([.manifests[]|select(.platform.os=="linux")|.platform.architecture]|sort)==["amd64","arm64"] and
+            ([.manifests[].digest]|unique|length)==(.manifests|length) and
+            all(.manifests[];(.digest|test("^sha256:[0-9a-f]{64}$")) and
+              ((.platform.os=="linux" and (.platform.architecture=="amd64" or .platform.architecture=="arm64")) or
+               (.platform.os=="unknown" and .platform.architecture=="unknown" and .annotations["vnd.docker.reference.type"]=="attestation-manifest")))
+          ' <<< "$manifest" >/dev/null
+          for arch in amd64 arm64; do
+            child=$(jq -er --arg arch "$arch" '.manifests[]|select(.platform.os=="linux" and .platform.architecture==$arch)|.digest' <<< "$manifest")
+            config=$(docker buildx imagetools inspect "$image@$child" --format '{{json .Image}}')
+            jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" '.os=="linux" and .architecture==$arch and .config.Labels["org.opencontainers.image.revision"]==$sha and .config.Labels["org.opencontainers.image.source"]=="https://github.com/GoCodeAlone/workflow-plugin-github"' <<< "$config" >/dev/null
+          done
+          printf 'verified OCI index %s\n' "$EXPECTED_IMAGE_DIGEST"
       - name: Trigger registry manifest sync
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
         with:

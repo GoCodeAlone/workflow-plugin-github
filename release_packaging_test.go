@@ -915,7 +915,7 @@ func TestBuildWorkflowsUsePatchedModuleToolchain(t *testing.T) {
 	}
 	for path, requiredJobs := range map[string][]string{
 		".github/workflows/ci.yml":      {"test", "windows-provider-journal", "owner-trusted-darwin-runner-job"},
-		".github/workflows/release.yml": {"release", "publish-runner-job-image"},
+		".github/workflows/release.yml": {"release", "postpublish-verify-release", "publish-runner-job-image"},
 	} {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -989,7 +989,11 @@ func TestReleasePublishesGitHubActionsRunnerJobImage(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"needs: release",
+		"needs: [release, postpublish-verify-release]",
+		"github.event_name == 'workflow_dispatch'",
+		"inputs.operation == 'image'",
+		"needs.release.result == 'skipped'",
+		"needs.postpublish-verify-release.result == 'success'",
 		"!contains(github.ref_name, '-')",
 		"github.repository == 'GoCodeAlone/workflow-plugin-github'",
 		"packages: write",
@@ -1222,4 +1226,142 @@ func listItemWithID(section, id string) string {
 		return strings.Join(item, "\n")
 	}
 	return ""
+}
+
+// The tag push must produce only a draft receipt. Image and registry are
+// separate explicit postpublication dispatches after an independently
+// approved, immutable exact release. Parse real workflow job conditions,
+// never comments or a competing condition hidden by a substring match.
+func validateReleasePublicationSeparation(data []byte) error {
+	var w struct {
+		On   map[string]yaml.Node
+		Jobs map[string]struct {
+			If    string
+			Needs []string
+			Steps []struct {
+				Name string
+				Uses string
+				Run  string
+				With map[string]any
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	if len(w.On) != 2 || w.On["push"].Kind == 0 || w.On["workflow_dispatch"].Kind == 0 || len(w.Jobs) != 4 {
+		return fmt.Errorf("release workflow requires only tag push and explicit postpublication dispatch")
+	}
+	pushNode := w.On["push"]
+	var push map[string][]string
+	if err := pushNode.Decode(&push); err != nil || len(push) != 1 || !slices.Equal(push["tags"], []string{"v*"}) {
+		return fmt.Errorf("release producer requires only version tag pushes")
+	}
+	dispatchNode := w.On["workflow_dispatch"]
+	var dispatch struct {
+		Inputs map[string]struct {
+			Required bool
+			Type     string
+			Options  []string
+		}
+	}
+	if err := dispatchNode.Decode(&dispatch); err != nil || len(dispatch.Inputs) != 6 ||
+		!dispatch.Inputs["operation"].Required || dispatch.Inputs["operation"].Type != "choice" ||
+		!slices.Equal(dispatch.Inputs["operation"].Options, []string{"image", "registry"}) {
+		return fmt.Errorf("postpublication requires one explicit operation choice")
+	}
+	for _, key := range []string{"expected_source_sha", "expected_release_id", "expected_darwin_archive_sha256", "expected_linux_archive_sha256"} {
+		if input := dispatch.Inputs[key]; !input.Required || input.Type != "string" {
+			return fmt.Errorf("postpublication immutable source and asset identity inputs required")
+		}
+	}
+	if input := dispatch.Inputs["expected_image_digest"]; input.Required || input.Type != "string" {
+		return fmt.Errorf("registry operation digest input must remain explicitly checked by operation")
+	}
+	compact := func(value string) string { return strings.Join(strings.Fields(value), " ") }
+	if compact(w.Jobs["release"].If) != "github.event_name == 'push'" ||
+		compact(w.Jobs["postpublish-verify-release"].If) != "github.event_name == 'workflow_dispatch' && github.repository == 'GoCodeAlone/workflow-plugin-github'" {
+		return fmt.Errorf("draft and immutable postpublish verification must have disjoint triggers")
+	}
+	const imageIf = "always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'image' && needs.release.result == 'skipped' && needs.postpublish-verify-release.result == 'success' && !contains(github.ref_name, '-') && github.repository == 'GoCodeAlone/workflow-plugin-github'"
+	const registryIf = "always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'registry' && needs.release.result == 'skipped' && needs.postpublish-verify-release.result == 'success' && needs.publish-runner-job-image.result == 'skipped' && !contains(github.ref_name, '-') && github.repository == 'GoCodeAlone/workflow-plugin-github'"
+	image, registry := w.Jobs["publish-runner-job-image"], w.Jobs["notify-workflow-registry"]
+	if compact(image.If) != imageIf || strings.Join(image.Needs, ",") != "release,postpublish-verify-release" ||
+		compact(registry.If) != registryIf || strings.Join(registry.Needs, ",") != "release,postpublish-verify-release,publish-runner-job-image" {
+		return fmt.Errorf("postpublication effects require explicit disjoint operations and successful immutable release verification")
+	}
+	pre, producer, custody, receipt := -1, -1, -1, -1
+	for i, step := range w.Jobs["release"].Steps {
+		if strings.Contains(step.Run, "gh release edit") || strings.Contains(step.Run, "gh release create") ||
+			strings.HasPrefix(step.Uses, "docker/build-push-action@") || strings.HasPrefix(step.Uses, "peter-evans/repository-dispatch@") {
+			return fmt.Errorf("draft path must not publish or dispatch")
+		}
+		switch {
+		case step.Name == "Require fresh draft absence immediately before release build":
+			pre = i
+		case strings.HasPrefix(step.Uses, "goreleaser/goreleaser-action@"):
+			if producer >= 0 || step.With["version"] != "v2.20.7" || step.With["args"] != "release --clean" {
+				return fmt.Errorf("one pinned GoReleaser draft producer required")
+			}
+			producer = i
+		case step.Name == "Capture exact draft asset custody":
+			custody = i
+		case strings.HasPrefix(step.Uses, "actions/upload-artifact@"):
+			receipt = i
+		}
+	}
+	if pre < 0 || producer != pre+1 || custody <= producer || receipt != custody+1 {
+		return fmt.Errorf("draft absence, producer, custody and receipt order differs")
+	}
+	guard := -1
+	for i, step := range image.Steps {
+		if step.Name == "Require unused exact image version immediately before publication" {
+			guard = i
+		}
+		if strings.HasPrefix(step.Uses, "docker/build-push-action@") && (guard < 0 || i != guard+1) {
+			return fmt.Errorf("image publisher requires immediate exact version absence guard")
+		}
+	}
+	guard = -1
+	for i, step := range registry.Steps {
+		if step.Name == "Recheck independently approved immutable source image digest" {
+			guard = i
+		}
+		if strings.HasPrefix(step.Uses, "peter-evans/repository-dispatch@") && (guard < 0 || i != guard+1) {
+			return fmt.Errorf("registry dispatch requires immediate approved source image check")
+		}
+	}
+	return validateRunnerJobVersionOnlyTags(data)
+}
+
+func TestReleasePublicationSeparation(t *testing.T) {
+	data, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReleasePublicationSeparation(data); err != nil {
+		t.Fatal(err)
+	}
+	for name, pair := range map[string][2]string{
+		"branch_push":        {"tags:\n      - 'v*'", "branches:\n      - main"},
+		"missing_operation":  {"- registry\n", "- other\n"},
+		"tag_image":          {"inputs.operation == 'image'", "inputs.operation == 'image' || github.event_name == 'push'"},
+		"registry_on_image":  {"inputs.operation == 'registry'", "inputs.operation == 'image'"},
+		"skip_verification":  {"needs.postpublish-verify-release.result == 'success'", "needs.postpublish-verify-release.result != 'failure'"},
+		"floating_producer":  {"version: 'v2.20.7'", "version: '~>v2'"},
+		"no_draft_preflight": {"name: Require fresh draft absence immediately before release build", "name: Missing preflight"},
+		"no_image_guard":     {"name: Require unused exact image version immediately before publication", "name: Missing image guard"},
+		"no_registry_guard":  {"name: Recheck independently approved immutable source image digest", "name: Missing registry guard"},
+		"auto_publish":       {"- name: Capture exact draft asset custody", "- name: Unapproved publication\n        run: gh release edit v1.2.0 --draft=false\n      - name: Capture exact draft asset custody"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := bytes.Replace(data, []byte(pair[0]), []byte(pair[1]), 1)
+			if bytes.Equal(data, bad) {
+				t.Fatal("mutation did not change workflow")
+			}
+			if err := validateReleasePublicationSeparation(bad); err == nil {
+				t.Fatal("unsafe release publication lifecycle accepted")
+			}
+		})
+	}
 }
