@@ -107,3 +107,104 @@ jobs:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: url.https://${{ secrets.RELEASES_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: https://github.com/
+  owner-trusted-darwin-runner-job:
+    # Public hosted qualification only. No personal runner, JIT or group
+    # admission. Do not expose existing private module credentials to forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prefetch locked native module dependencies
+        timeout-minutes: 7
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOPRIVATE: github.com/GoCodeAlone/*
+          GONOSUMCHECK: github.com/GoCodeAlone/*
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.RELEASES_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: |
+          set -euo pipefail
+          owned=$(mktemp -d "$RUNNER_TEMP/owner-trusted-darwin-mod.XXXXXXXX")
+          mkdir -m 700 "$owned/modcache"
+          export GOMODCACHE="$owned/modcache"
+          go mod download
+          git diff --exit-code -- go.mod go.sum
+          printf 'GOMODCACHE=%s\n' "$GOMODCACHE" >> "$GITHUB_ENV"
+      - name: Qualify native owner-trusted runner source and distribution
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOMAXPROCS: "2"
+          GOPROXY: "off"
+          GONOPROXY: none
+          GOSUMDB: "off"
+          GOAUTH: "off"
+          GOVCS: "*:off"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "0"
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          test "$(go env GOOS)" = darwin
+          test "$(go env GOHOSTOS)" = darwin
+          test "$(go env GOARCH)" = arm64
+          test "$(go env GOHOSTARCH)" = arm64
+          test "$(id -u)" -ne 0
+          case "$GOMODCACHE" in "$RUNNER_TEMP"/owner-trusted-darwin-mod.*/modcache) ;; *) exit 1 ;; esac
+          test -d "$GOMODCACHE"
+          test "$(go env GOMODCACHE)" = "$GOMODCACHE"
+          scratch=$(mktemp -d "$RUNNER_TEMP/owner-trusted-darwin.XXXXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          export OWNER_TRUSTED_DARWIN_OFFICIAL_ARCHIVE="$scratch/actions-runner-osx-arm64-2.338.2.tar.gz"
+          curl --fail --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --max-filesize 128748638 \
+            https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-osx-arm64-2.338.2.tar.gz \
+            --output "$OWNER_TRUSTED_DARWIN_OFFICIAL_ARCHIVE"
+          test "$(wc -c < "$OWNER_TRUSTED_DARWIN_OFFICIAL_ARCHIVE" | tr -d ' ')" = 128748638
+          printf '%s  %s\n' 25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388 "$OWNER_TRUSTED_DARWIN_OFFICIAL_ARCHIVE" | shasum -a 256 -c -
+          required=()
+          while IFS= read -r name; do
+            required+=("$name")
+          done < .github/scripts/owner-trusted-darwin-test-names.txt
+          test "${#required[@]}" -eq 52
+          pkg=github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job
+          for mode in ordinary race; do
+            flags=()
+            if [ "$mode" = race ]; then flags=(-race); fi
+            go test -mod=readonly -p=2 -count=1 -timeout=5m -json "${flags[@]+"${flags[@]}"}" \
+              -run '^TestOwnerTrustedDarwin' ./cmd/github-actions-runner-job | tee "$scratch/$mode.jsonl"
+            go run -mod=readonly ./.github/scripts/verify-go-test-receipt "$scratch/$mode.jsonl" "$pkg" "${required[@]}"
+          done
+          go vet -mod=readonly ./cmd/github-actions-runner-job
+          export GITHUB_NATIVE_RUNNER_JOB_BINARY="$scratch/github-actions-runner-job"
+          export GITHUB_NATIVE_RUNNER_JOB_SOURCE="$(git rev-parse HEAD)"
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=true -o "$GITHUB_NATIVE_RUNNER_JOB_BINARY" ./cmd/github-actions-runner-job
+          go test -mod=readonly -count=1 -timeout=3m -json \
+            ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | tee "$scratch/archive-verifier.jsonl"
+          go run -mod=readonly ./.github/scripts/verify-go-test-receipt "$scratch/archive-verifier.jsonl" command-line-arguments \
+            TestVerifyDarwinARM64RunnerArchive \
+            TestVerifyDarwinARM64RunnerArchive/native \
+            TestVerifyDarwinARM64RunnerArchive/wrong_source \
+            TestVerifyDarwinARM64RunnerArchive/null_source \
+            TestVerifyDarwinARM64RunnerArchive/missing_runner \
+            TestVerifyDarwinARM64RunnerArchive/duplicate_runner \
+            TestVerifyDarwinARM64RunnerArchive/invalid_runner \
+            TestVerifyDarwinARM64RunnerArchive/nonexecuting_runner \
+            TestVerifyDarwinARM64RunnerArchive/unsupported_amd64
+          git diff --exit-code -- go.mod go.sum

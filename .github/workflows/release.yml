@@ -104,6 +104,18 @@ jobs:
           test ! -L "$release_dir/workflow-plugin-github"
           cmp -s "$BIN" "$release_dir/workflow-plugin-github"
           wfctl plugin verify-capabilities --binary "$BIN" "$release_dir"
+      - name: Verify Darwin ARM64 runner-job archive (post-build)
+        run: |
+          set -euo pipefail
+          source=$(git rev-parse HEAD)
+          test "$source" = "$GITHUB_SHA"
+          archive=dist/workflow-plugin-github-darwin-arm64.tar.gz
+          test -d dist
+          test ! -L dist
+          test -f "$archive"
+          test ! -L "$archive"
+          test "$(realpath -e -- "$archive")" = "$(pwd -P)/$archive"
+          GOWORK=off go run ./.github/scripts/verify-release-archive.go darwin-arm64 "$archive" "$source"
       - name: Publish release (was draft during asset upload)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
