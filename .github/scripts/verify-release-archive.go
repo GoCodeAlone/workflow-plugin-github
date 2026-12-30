@@ -4,14 +4,23 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"debug/buildinfo"
+	"debug/macho"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"strings"
 )
 
 func verifyReleaseArchive(platform, archive string) error {
+	return verifyReleaseArchiveForSource(platform, archive, "")
+}
+
+func verifyReleaseArchiveForSource(platform, archive, source string) error {
 	expected := map[string]bool{
 		"LICENSE":   false,
 		"README.md": false,
@@ -35,7 +44,12 @@ func verifyReleaseArchive(platform, archive string) error {
 	case "linux":
 		expected["github-actions-runner-job"] = false
 	case "darwin":
-		// The same package layout, without the Linux-only runner job.
+		// Legacy Darwin AMD64 archive, without the runner job.
+	case "darwin-arm64":
+		if !validNativeReleaseSource(source) {
+			return errors.New("Darwin ARM64 archive requires exact source")
+		}
+		expected["github-actions-runner-job"] = false
 	default:
 		return errors.New("unsupported archive platform")
 	}
@@ -70,6 +84,15 @@ func verifyReleaseArchive(platform, archive string) error {
 				return errors.New("unsupported archive member metadata")
 			}
 		}
+		if platform == "darwin-arm64" && h.Name == "github-actions-runner-job" {
+			if h.Size <= 0 || h.Size > 256<<20 || h.Mode&0111 == 0 {
+				return errors.New("invalid Darwin runner binary member")
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, h.Size))
+			if err != nil || int64(len(data)) != h.Size || !validDarwinRunnerReleaseBinary(data, source) {
+				return errors.New("Darwin runner binary source or platform differs")
+			}
+		}
 		expected[h.Name] = true
 	}
 	for _, seen := range expected {
@@ -97,12 +120,52 @@ func verifyReleaseArchive(platform, archive string) error {
 	return nil
 }
 
+func validNativeReleaseSource(source string) bool {
+	if len(source) != 40 || source == strings.Repeat("0", 40) {
+		return false
+	}
+	for _, c := range source {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validDarwinRunnerReleaseBinary(data []byte, source string) bool {
+	m, err := macho.NewFile(bytes.NewReader(data))
+	if err != nil || m.Cpu != macho.CpuArm64 || m.Type != macho.TypeExec {
+		return false
+	}
+	info, err := buildinfo.Read(bytes.NewReader(data))
+	if err != nil || info.Path != "github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job" ||
+		info.GoVersion != runtime.Version() {
+		return false
+	}
+	settings := map[string]string{}
+	for _, setting := range info.Settings {
+		if _, duplicate := settings[setting.Key]; duplicate {
+			return false
+		}
+		settings[setting.Key] = setting.Value
+	}
+	return settings["GOOS"] == "darwin" && settings["GOARCH"] == "arm64" && settings["CGO_ENABLED"] == "0" &&
+		settings["-buildmode"] == "exe" && settings["vcs"] == "git" && settings["vcs.revision"] == source && settings["vcs.modified"] == "false"
+}
+
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: verify-release-archive linux|darwin archive")
+	if len(os.Args) != 3 && len(os.Args) != 4 {
+		fmt.Fprintln(os.Stderr, "usage: verify-release-archive linux|darwin archive | darwin-arm64 archive source")
 		os.Exit(1)
 	}
-	if err := verifyReleaseArchive(os.Args[1], os.Args[2]); err != nil {
+	source := ""
+	if len(os.Args) == 4 {
+		if os.Args[1] != "darwin-arm64" {
+			os.Exit(1)
+		}
+		source = os.Args[3]
+	}
+	if err := verifyReleaseArchiveForSource(os.Args[1], os.Args[2], source); err != nil {
 		fmt.Fprintln(os.Stderr, "archive inventory:", err)
 		os.Exit(1)
 	}

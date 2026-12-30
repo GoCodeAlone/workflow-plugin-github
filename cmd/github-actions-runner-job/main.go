@@ -32,6 +32,7 @@ import (
 	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
 	"github.com/GoCodeAlone/workflow-plugin-github/internal"
 	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
+	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
 )
 
 const (
@@ -82,6 +83,9 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), terminationSignals()...)
 	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "--owner-trusted-darwin-package-v1" {
+		return runOwnerTrustedDarwinPackageEntry(ctx, os.Args[2:], os.Stdin, os.Stdout)
+	}
 	return runWithIOContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 }
 
@@ -264,6 +268,10 @@ type dynamicProviderOutput struct {
 }
 
 func (e dynamicProviderEnvelope) validate() error {
+	return e.validateForMode(false)
+}
+
+func (e dynamicProviderEnvelope) validateForMode(ownerTrustedDarwin bool) error {
 	if e.ProtocolVersion != computeProtocolVersion {
 		return fmt.Errorf("protocol_version must be %q", computeProtocolVersion)
 	}
@@ -276,8 +284,15 @@ func (e dynamicProviderEnvelope) validate() error {
 	if strings.TrimSpace(e.Operation) != providerOperation {
 		return fmt.Errorf("operation must be %q", providerOperation)
 	}
-	config, err := decodeProviderConfig(e.ProviderConfig)
+	config, err := decodeProviderConfigForMode(e.ProviderConfig, ownerTrustedDarwin)
 	if err != nil {
+		return err
+	}
+	if ownerTrustedDarwin {
+		if e.ServerManagedHandoff == nil {
+			return errAgentConfirmedRecord
+		}
+		_, err := runnerapi.CompileOwnerTrustedDarwinQueuedWorkflowInput(e.Input)
 		return err
 	}
 	if config.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
@@ -312,6 +327,10 @@ func validateProviderConfig(raw json.RawMessage) error {
 }
 
 func decodeProviderConfig(raw json.RawMessage) (compute.ProviderConfig, error) {
+	return decodeProviderConfigForMode(raw, false)
+}
+
+func decodeProviderConfigForMode(raw json.RawMessage, ownerTrustedDarwin bool) (compute.ProviderConfig, error) {
 	if len(raw) == 0 || !json.Valid(raw) {
 		return compute.ProviderConfig{}, fmt.Errorf("provider_config must be valid JSON")
 	}
@@ -327,7 +346,11 @@ func decodeProviderConfig(raw json.RawMessage) (compute.ProviderConfig, error) {
 	if err := config.Validate(); err != nil {
 		return compute.ProviderConfig{}, fmt.Errorf("validate provider_config: %w", err)
 	}
-	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || (config.ContractID != providercontract.GitHubRunnerContractID && config.ContractID != providercontract.GitHubRunnerApprovedDispatchContractID && config.ContractID != providercontract.GitHubRunnerManagedAttachContractID) {
+	supported := config.ContractID == providercontract.GitHubRunnerContractID || config.ContractID == providercontract.GitHubRunnerApprovedDispatchContractID || config.ContractID == providercontract.GitHubRunnerManagedAttachContractID
+	if ownerTrustedDarwin {
+		supported = config.ContractID == runnerapi.OwnerTrustedDarwinQueuedWorkflowContractID
+	}
+	if config.PluginID != "workflow-plugin-github" || config.ProviderID != "github-runner" || !supported {
 		return compute.ProviderConfig{}, fmt.Errorf("provider_config must identify workflow-plugin-github/github-runner and an explicitly supported contract")
 	}
 	return config, nil

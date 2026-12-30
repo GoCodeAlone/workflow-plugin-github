@@ -1,0 +1,387 @@
+//go:build darwin && arm64
+
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Exact upstream actions/runner v2.338.2 osx-arm64 archive, release asset
+// 678461029. The separately signed provider package launcher owns this
+// archive and the provider executable; this code never downloads or treats
+// a task-supplied digest as a signature.
+const ownerTrustedDarwinRunnerVersion = "2.338.2"
+const ownerTrustedDarwinRunnerArchiveBytes = 128748638
+const ownerTrustedDarwinRunnerArchiveSHA256 = "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388"
+const maxOwnerTrustedRunnerArchive = 256 << 20
+const maxOwnerTrustedRunnerUnpacked = 768 << 20
+const maxOwnerTrustedRunnerEntries = 20000
+
+var errOwnerTrustedDarwinPackage = errors.New("owner-trusted native runner package refused")
+
+type ownerTrustedDarwinArchiveIdentity struct {
+	os, arch, version, hash string
+	size                    int64
+}
+
+func ownerTrustedDarwinOfficialArchive() ownerTrustedDarwinArchiveIdentity {
+	return ownerTrustedDarwinArchiveIdentity{
+		os: "darwin", arch: "arm64", version: ownerTrustedDarwinRunnerVersion,
+		hash: ownerTrustedDarwinRunnerArchiveSHA256, size: ownerTrustedDarwinRunnerArchiveBytes,
+	}
+}
+
+// The owning signed-package loader passes the exact independently verified
+// component identity, archive location and fresh private attempt directory.
+// They are never workload configuration or additional execution authority.
+// No installation, network, registration or runner process occurs here.
+func prepareOwnerTrustedDarwinPackage(ctx context.Context, archive, attempt, trustedPath, componentRef, componentDigest string) (ownerTrustedDarwinListenerConfig, error) {
+	return prepareOwnerTrustedDarwinPackageWithIdentity(ctx, archive, attempt, trustedPath, componentRef, componentDigest, ownerTrustedDarwinOfficialArchive())
+}
+
+// The identity parameter is private so the inert extraction tests can use
+// small synthetic archives. Only the official compiled identity is used by
+// the production entry above.
+func prepareOwnerTrustedDarwinPackageWithIdentity(ctx context.Context, archive, attempt, trustedPath, componentRef, componentDigest string, identity ownerTrustedDarwinArchiveIdentity) (ownerTrustedDarwinListenerConfig, error) {
+	fail := func() (ownerTrustedDarwinListenerConfig, error) {
+		return ownerTrustedDarwinListenerConfig{}, errOwnerTrustedDarwinPackage
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return fail()
+	}
+	deadline, bounded := ctx.Deadline()
+	if !bounded || time.Until(deadline) > 2*time.Minute {
+		return fail()
+	}
+	if identity.os != "darwin" || identity.arch != "arm64" || identity.version != ownerTrustedDarwinRunnerVersion ||
+		identity.size <= 0 || identity.size > maxOwnerTrustedRunnerArchive || !managedHex(identity.hash, 64) ||
+		!strings.HasPrefix(componentRef, "provider://workflow-plugin-github/") || len(componentRef) <= len("provider://workflow-plugin-github/") ||
+		!strings.HasPrefix(componentDigest, "sha256:") || !managedHex(strings.TrimPrefix(componentDigest, "sha256:"), 64) ||
+		!ownerTrustedDarwinDirectory(attempt) || trustedPath == "" {
+		return fail()
+	}
+	for _, p := range filepath.SplitList(trustedPath) {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fail()
+		}
+	}
+	initialRoot, err := os.Lstat(attempt)
+	if err != nil {
+		return fail()
+	}
+	f, stat, err := openOwnerTrustedDarwinArchive(ctx, archive, identity)
+	if err != nil {
+		return fail()
+	}
+	defer f.Close()
+	// Complete read-only validation before creating even the first attempt
+	// directory. Reuse exactly the same held archive descriptor for extraction.
+	if err := scanOwnerTrustedDarwinArchive(ctx, f, nil); err != nil || !sameOwnerTrustedDarwinArchive(ctx, f, archive, stat, identity) {
+		return fail()
+	}
+	root, err := os.OpenRoot(attempt)
+	if err != nil {
+		return fail()
+	}
+	defer root.Close()
+	heldRoot, err := root.Stat(".")
+	if err != nil || !os.SameFile(initialRoot, heldRoot) {
+		return fail()
+	}
+	rootDir, err := root.Open(".")
+	if err != nil {
+		return fail()
+	}
+	entries, readErr := rootDir.ReadDir(1)
+	closeRootErr := rootDir.Close()
+	if readErr != io.EOF || closeRootErr != nil || len(entries) != 0 {
+		return fail()
+	}
+	for _, name := range []string{"runner", "home", "temp"} {
+		if ctx.Err() != nil || root.Mkdir(name, 0700) != nil {
+			return fail()
+		}
+	}
+	runnerDir := filepath.Join(attempt, "runner")
+	runnerRoot, err := root.OpenRoot("runner")
+	if err != nil {
+		return fail()
+	}
+	defer runnerRoot.Close()
+	if err := scanOwnerTrustedDarwinArchive(ctx, f, runnerRoot); err != nil || !sameOwnerTrustedDarwinArchive(ctx, f, archive, stat, identity) {
+		// Partial private materialization remains in the exact owner's
+		// quarantine. Never delete or retry an uncertain workspace here.
+		return fail()
+	}
+	listener := filepath.Join(runnerDir, "bin", "Runner.Listener")
+	listenerFile, err := runnerRoot.Open("bin/Runner.Listener")
+	if err != nil {
+		return fail()
+	}
+	h := sha256.New()
+	n, hashErr := io.Copy(h, io.LimitReader(ownerTrustedDarwinContextReader{ctx: ctx, r: listenerFile}, 256<<20+1))
+	closeErr := listenerFile.Close()
+	listenerDigest := hex.EncodeToString(h.Sum(nil))
+	if hashErr != nil || closeErr != nil || n <= 0 || n > 256<<20 || !ownerTrustedDarwinExecutable(listener, listenerDigest) {
+		return fail()
+	}
+	currentRoot, err := os.Lstat(attempt)
+	if ctx.Err() != nil || err != nil || !os.SameFile(heldRoot, currentRoot) || !ownerTrustedDarwinDirectory(attempt) {
+		return fail()
+	}
+	return ownerTrustedDarwinListenerConfig{
+		RunnerDir: runnerDir, Home: filepath.Join(attempt, "home"), Temp: filepath.Join(attempt, "temp"), TrustedPath: trustedPath,
+		ListenerDigest: listenerDigest, ComponentRef: componentRef, ComponentDigest: componentDigest,
+	}, nil
+}
+
+func openOwnerTrustedDarwinArchive(ctx context.Context, name string, identity ownerTrustedDarwinArchiveIdentity) (*os.File, unix.Stat_t, error) {
+	var st unix.Stat_t
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name {
+		return nil, st, errOwnerTrustedDarwinPackage
+	}
+	if actual, err := filepath.EvalSymlinks(name); err != nil || actual != name {
+		return nil, st, errOwnerTrustedDarwinPackage
+	}
+	fd, err := unix.Open(name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, st, errOwnerTrustedDarwinPackage
+	}
+	f := os.NewFile(uintptr(fd), name)
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) ||
+		st.Mode&0022 != 0 || st.Size != identity.size || !sameOwnerTrustedDarwinArchive(ctx, f, name, st, identity) {
+		_ = f.Close()
+		return nil, st, errOwnerTrustedDarwinPackage
+	}
+	return f, st, nil
+}
+
+func sameOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, name string, expected unix.Stat_t, identity ownerTrustedDarwinArchiveIdentity) bool {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(ownerTrustedDarwinContextReader{ctx: ctx, r: f}, identity.size+1))
+	var current, named unix.Stat_t
+	same := func(a, b unix.Stat_t) bool {
+		return a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size && a.Mode == b.Mode &&
+			a.Uid == b.Uid && a.Nlink == b.Nlink && a.Mtim == b.Mtim && a.Ctim == b.Ctim
+	}
+	return ctx.Err() == nil && err == nil && n == identity.size && hex.EncodeToString(h.Sum(nil)) == identity.hash &&
+		unix.Fstat(int(f.Fd()), &current) == nil && unix.Lstat(name, &named) == nil && same(expected, current) && same(current, named)
+}
+
+// Use the existing release archive verifier's regular-file, no-link,
+// timestamp-only metadata and zero-padding discipline. The official runner
+// distribution has its own inventory, not the plugin release archive's fixed
+// file list. Reject case-fold aliases and parent/file collisions before
+// materialization because Darwin filesystems are commonly case-insensitive.
+func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Root) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return errOwnerTrustedDarwinPackage
+	}
+	br := bufio.NewReader(ownerTrustedDarwinContextReader{ctx: ctx, r: f})
+	gz, err := gzip.NewReader(br)
+	if err != nil {
+		return errOwnerTrustedDarwinPackage
+	}
+	defer gz.Close()
+	gz.Multistream(false)
+	tr := tar.NewReader(gz)
+	seen := map[string]string{}
+	dirs := map[string]string{}
+	files := map[string]bool{}
+	var total int64
+	count := 0
+	rootSeen, listenerSeen := false, false
+	for {
+		if ctx.Err() != nil {
+			return errOwnerTrustedDarwinPackage
+		}
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		count++
+		if err != nil || count > maxOwnerTrustedRunnerEntries || h.Size < 0 || h.Size > 256<<20 || h.Mode&07000 != 0 || h.Linkname != "" {
+			return errOwnerTrustedDarwinPackage
+		}
+		isDir := h.Typeflag == tar.TypeDir
+		if !isDir && h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+			return errOwnerTrustedDarwinPackage
+		}
+		for key := range h.PAXRecords {
+			switch key {
+			case "mtime", "atime", "ctime":
+			default:
+				return errOwnerTrustedDarwinPackage
+			}
+		}
+		if isDir && (h.Name == "." || h.Name == "./") {
+			if rootSeen || h.Size != 0 {
+				return errOwnerTrustedDarwinPackage
+			}
+			rootSeen = true
+			continue
+		}
+		name := strings.TrimPrefix(h.Name, "./")
+		if isDir {
+			name = strings.TrimSuffix(name, "/")
+		}
+		if !validOwnerTrustedDarwinMember(name) || (isDir && h.Size != 0) {
+			return errOwnerTrustedDarwinPackage
+		}
+		key := strings.ToLower(name)
+		if _, duplicate := seen[key]; duplicate {
+			return errOwnerTrustedDarwinPackage
+		}
+		seen[key] = name
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			parentKey := strings.ToLower(parent)
+			if files[parentKey] || (dirs[parentKey] != "" && dirs[parentKey] != parent) {
+				return errOwnerTrustedDarwinPackage
+			}
+			dirs[parentKey] = parent
+		}
+		if isDir {
+			if files[key] || (dirs[key] != "" && dirs[key] != name) {
+				return errOwnerTrustedDarwinPackage
+			}
+			dirs[key] = name
+			if root != nil && root.MkdirAll(name, 0700) != nil {
+				return errOwnerTrustedDarwinPackage
+			}
+			continue
+		}
+		if dirs[key] != "" || total > maxOwnerTrustedRunnerUnpacked-h.Size {
+			return errOwnerTrustedDarwinPackage
+		}
+		files[key] = true
+		total += h.Size
+		if name == "bin/Runner.Listener" {
+			if h.Size == 0 || h.Mode&0111 == 0 {
+				return errOwnerTrustedDarwinPackage
+			}
+			listenerSeen = true
+		}
+		if root == nil {
+			// Force the read-only validation to consume each member's actual
+			// data, not merely seek past an advertised size.
+			if _, err := io.CopyN(io.Discard, ownerTrustedDarwinContextReader{ctx: ctx, r: tr}, h.Size); err != nil {
+				return errOwnerTrustedDarwinPackage
+			}
+			continue
+		}
+		if parent := path.Dir(name); parent != "." && root.MkdirAll(parent, 0700) != nil {
+			return errOwnerTrustedDarwinPackage
+		}
+		mode := os.FileMode(0600)
+		if h.Mode&0111 != 0 {
+			mode |= 0100
+		}
+		out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			return errOwnerTrustedDarwinPackage
+		}
+		_, copyErr := io.CopyN(out, ownerTrustedDarwinContextReader{ctx: ctx, r: tr}, h.Size)
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil {
+			return errOwnerTrustedDarwinPackage
+		}
+	}
+	if !listenerSeen {
+		return errOwnerTrustedDarwinPackage
+	}
+	// Finish the gzip checksum and refuse nonzero or excessive tar padding,
+	// concatenated gzip streams and bytes outside the sole gzip stream.
+	var pad [4096]byte
+	padded := 0
+	for {
+		n, err := gz.Read(pad[:])
+		padded += n
+		if padded > 1<<20 {
+			return errOwnerTrustedDarwinPackage
+		}
+		for _, b := range pad[:n] {
+			if b != 0 {
+				return errOwnerTrustedDarwinPackage
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return errOwnerTrustedDarwinPackage
+		}
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		return errOwnerTrustedDarwinPackage
+	}
+	if ctx.Err() != nil {
+		return errOwnerTrustedDarwinPackage
+	}
+	return nil
+}
+
+func validOwnerTrustedDarwinMember(name string) bool {
+	if name == "" || len(name) > 1024 || path.Clean(name) != name || name == "." || name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:") {
+		return false
+	}
+	for _, c := range name {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || part == "." || part == ".." || strings.TrimSpace(part) != part {
+			return false
+		}
+	}
+	switch strings.ToLower(strings.Split(name, "/")[0]) {
+	case ".env", ".path", ".runner", ".credentials", ".credentials_rsaparams", ".service", "_work", "_diag":
+		// A pristine distribution must not provide prior registration,
+		// ambient environment or work history.
+		return false
+	}
+	return true
+}
+
+type ownerTrustedDarwinContextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ownerTrustedDarwinContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+// prepareOwnerTrustedDarwinPackageListener is the actual private native
+// component setup seam. The cooperating owner first verifies the signed
+// component and binds the fresh attempt workspace, then prepares the
+// distribution before JIT issuance. The returned one-use listener alone
+// consumes the later exact private handoff. On any setup error retain the
+// exact attempt workspace for owner disposition, never retry or delete here.
+func prepareOwnerTrustedDarwinPackageListener(ctx context.Context, archive, attempt, trustedPath, componentRef, componentDigest string) (*ownerTrustedDarwinListener, error) {
+	config, err := prepareOwnerTrustedDarwinPackage(ctx, archive, attempt, trustedPath, componentRef, componentDigest)
+	if err != nil {
+		return nil, err
+	}
+	return newOwnerTrustedDarwinListener(config), nil
+}

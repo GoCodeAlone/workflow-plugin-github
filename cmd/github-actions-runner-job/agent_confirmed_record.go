@@ -149,6 +149,10 @@ func managedNonce(s string) bool {
 }
 
 func parseAgentConfirmed(e dynamicProviderEnvelope, now time.Time) (agentConfirmedLaunch, error) {
+	return parseAgentConfirmedForMode(e, now, false)
+}
+
+func parseAgentConfirmedForMode(e dynamicProviderEnvelope, now time.Time, ownerTrustedDarwin bool) (agentConfirmedLaunch, error) {
 	refuse := func() (agentConfirmedLaunch, error) { return agentConfirmedLaunch{}, errAgentConfirmedRecord }
 	var r agentConfirmedRecord
 	var b agentConfirmedBinding
@@ -161,39 +165,57 @@ func parseAgentConfirmed(e dynamicProviderEnvelope, now time.Time) (agentConfirm
 		return refuse()
 	}
 	// Retain existing schema/approved-head/request validation; no legacy sidecar.
-	if e.validate() != nil {
+	if e.validateForMode(ownerTrustedDarwin) != nil {
 		return refuse()
 	}
 	var configKeys map[string]json.RawMessage
 	if decodeAgentObject(b.ProviderConfig, &configKeys, "plugin_id", "provider_id", "contract_id", "version", "config_ref", "config_digest") != nil {
 		return refuse()
 	}
-	bc, err := decodeProviderConfig(b.ProviderConfig)
+	bc, err := decodeProviderConfigForMode(b.ProviderConfig, ownerTrustedDarwin)
 	if err != nil {
 		return refuse()
 	}
-	ec, err := decodeProviderConfig(e.ProviderConfig)
+	ec, err := decodeProviderConfigForMode(e.ProviderConfig, ownerTrustedDarwin)
 	if err != nil || bc != ec {
 		return refuse()
 	}
 	var req internal.EphemeralRunnerJobRequest
 	var spec internal.EphemeralRunnerJobSpec
-	if ec.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
+	if ownerTrustedDarwin || ec.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
 		// New attach never accepts caller-selected sidecar authority. The
 		// released compiler binds the job, registration inventory and launch
 		// parameters to the same digest independently computed by the server.
 		if decodeAgentObject(e.ProviderConfig, &configKeys, "plugin_id", "provider_id", "contract_id", "version", "config_ref", "config_digest") != nil {
 			return refuse()
 		}
-		compiled, err := runnerapi.CompileManagedQueuedWorkflowInput(e.Input)
+		compile := runnerapi.CompileManagedQueuedWorkflowInput
+		targetOS := "linux"
+		if ownerTrustedDarwin {
+			compile = runnerapi.CompileOwnerTrustedDarwinQueuedWorkflowInput
+			targetOS = "darwin"
+			if runtime.GOOS != targetOS || runtime.GOARCH != "arm64" {
+				return refuse()
+			}
+		}
+		compiled, err := compile(e.Input)
 		if err != nil || compiled.Architecture != runtime.GOARCH || compiled.RequestDigest != b.RequestDigest {
 			return refuse()
 		}
 		req = internal.EphemeralRunnerJobRequest{
-			Mode: internal.EphemeralRunnerJobModeAttachToQueued, OS: "linux", WorkerID: compiled.Spec.WorkerID, TaskID: compiled.Spec.TaskID,
+			Mode: internal.EphemeralRunnerJobModeAttachToQueued, OS: targetOS, WorkerID: compiled.Spec.WorkerID, TaskID: compiled.Spec.TaskID,
 			Organization: compiled.Spec.Organization, Repository: compiled.Target.Repository, RunnerGroup: compiled.Spec.RunnerGroup,
 			RequirePreflight: true, TimeoutSeconds: compiled.Spec.TimeoutSeconds, RequiredRuntimeCaps: compiled.Spec.RequiredRuntimeCaps,
 			ArtifactPaths: compiled.Spec.ArtifactPaths,
+		}
+		if ownerTrustedDarwin {
+			req.ExpectedHeadSHA = compiled.Target.HeadSHA
+			req.ExpectedRepositoryID = compiled.Target.RepositoryID
+			req.ExpectedRunnerGroupID = compiled.RunnerGroupID
+			req.ExpectedRunAttempt = compiled.Target.Attempt
+			req.Ref = compiled.Target.Ref
+			req.WorkflowRunID = compiled.Target.RunID
+			req.WorkflowJobID = compiled.Target.JobID
 		}
 		spec = internal.EphemeralRunnerJobSpec{RunnerName: compiled.Spec.RunnerName, RunnerGroup: compiled.Spec.RunnerGroup, Labels: compiled.Spec.Labels}
 	} else {

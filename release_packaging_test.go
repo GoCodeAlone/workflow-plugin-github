@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -156,7 +157,7 @@ func testGitHubCLIReleaseArchives(t *testing.T, linuxAMD64Only bool) {
 		}
 		checkReleaseArchiveVCS(t, path, revision, []string{"github" + ext})
 		providerBinaries := []string{"workflow-plugin-github" + ext, "github-runner-provider" + ext}
-		if strings.HasPrefix(platform, "linux-") {
+		if strings.HasPrefix(platform, "linux-") || platform == "darwin-arm64" {
 			providerBinaries = append(providerBinaries, "github-actions-runner-job")
 		}
 		checkReleaseArchiveVCS(t, filepath.Join(dir, "dist", "workflow-plugin-github-"+platform+".tar.gz"), revision, providerBinaries)
@@ -412,6 +413,9 @@ func checkReleaseArchiveVCS(t *testing.T, path, revision string, binaries []stri
 			t.Fatal(err)
 		}
 		if !want[header.Name] {
+			if header.Name == "github-actions-runner-job" {
+				t.Fatalf("unexpected runner-job binary in %s", path)
+			}
 			continue
 		}
 		regular := header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA
@@ -728,13 +732,37 @@ func TestReleaseArchiveIncludesGitHubActionsRunnerJob(t *testing.T) {
 	if _, err := os.Stat("cmd/github-actions-runner-job/main.go"); err != nil {
 		t.Fatalf("github-actions-runner-job command must exist: %v", err)
 	}
-	build := listItemWithID(topLevelSection(string(data), "builds:"), "github-actions-runner-job")
-	if !strings.Contains(build, "goos:\n      - linux") || strings.Contains(build, "      - darwin") || strings.Contains(build, "      - windows") {
-		t.Fatalf("github-actions-runner-job release targets must be Linux-only:\n%s", build)
+	var release struct {
+		Builds []struct {
+			ID     string
+			Goos   []string
+			Goarch []string
+			Ignore []struct {
+				Goos   string
+				Goarch string
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &release); err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, build := range release.Builds {
+		if build.ID != "github-actions-runner-job" {
+			continue
+		}
+		found++
+		if !slices.Equal(build.Goos, []string{"linux", "darwin"}) || !slices.Equal(build.Goarch, []string{"amd64", "arm64"}) ||
+			len(build.Ignore) != 1 || build.Ignore[0].Goos != "darwin" || build.Ignore[0].Goarch != "amd64" {
+			t.Fatal("runner-job release targets must be Linux amd64/arm64 and Darwin arm64 only")
+		}
+	}
+	if found != 1 {
+		t.Fatal("expected exactly one runner-job release build")
 	}
 	archive := listItemWithID(topLevelSection(string(data), "archives:"), "workflow-plugin-github")
 	if !strings.Contains(archive, "allow_different_binary_count: true") {
-		t.Fatal("release archive must explicitly allow the Linux-only runner job to be absent from other platform archives")
+		t.Fatal("release archive must explicitly allow the runner job to be absent from unsupported platform archives")
 	}
 }
 
@@ -886,7 +914,7 @@ func TestBuildWorkflowsUsePatchedModuleToolchain(t *testing.T) {
 		t.Fatal("go.mod must select only compilers satisfying GO-2026-6611's branch-specific fix floors")
 	}
 	for path, requiredJobs := range map[string][]string{
-		".github/workflows/ci.yml":      {"test", "windows-provider-journal"},
+		".github/workflows/ci.yml":      {"test", "windows-provider-journal", "owner-trusted-darwin-runner-job"},
 		".github/workflows/release.yml": {"release", "publish-runner-job-image"},
 	} {
 		data, err := os.ReadFile(path)
