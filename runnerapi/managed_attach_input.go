@@ -14,6 +14,11 @@ import (
 
 const ManagedQueuedWorkflowContractID = "github.runner_provider.managed_attach.v1"
 
+// OwnerTrustedDarwinQueuedWorkflowContractID is a distinct, explicitly
+// owner-trusted native execution contract. It grants no intake, installation,
+// runner, workspace or execution authority and is not a protected sandbox.
+const OwnerTrustedDarwinQueuedWorkflowContractID = "github.runner_provider.owner_trusted_darwin_attach.v1"
+
 var ErrManagedQueuedWorkflowInput = errors.New("managed queued workflow input refused")
 
 // ManagedQueuedWorkflow binds an already-authorized queued identity to its
@@ -59,6 +64,18 @@ type managedQueuedInput struct {
 // signed worker package, only for the explicit managed-attach contract. Strict
 // fields and domain-separated digest do not alter old approved-dispatch hashes.
 func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error) {
+	return compileManagedQueuedWorkflowInput(raw, false)
+}
+
+// CompileOwnerTrustedDarwinQueuedWorkflowInput accepts only Darwin ARM64,
+// main push and explicit self-hosted/macOS/ARM64 job labels. Selection of this
+// separate reviewed contract and independent same-repository head observation
+// remain the caller's responsibility. Never use this as a fallback.
+func CompileOwnerTrustedDarwinQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error) {
+	return compileManagedQueuedWorkflowInput(raw, true)
+}
+
+func compileManagedQueuedWorkflowInput(raw []byte, ownerTrustedDarwin bool) (ManagedQueuedWorkflow, error) {
 	fail := func() (ManagedQueuedWorkflow, error) { return ManagedQueuedWorkflow{}, ErrManagedQueuedWorkflowInput }
 	if len(raw) == 0 || len(raw) > 64<<10 || !utf8.Valid(raw) {
 		return fail()
@@ -87,7 +104,15 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 	if json.Unmarshal(raw, &in) != nil {
 		return fail()
 	}
-	if in.Mode != "attach_to_queued" || in.OS != "linux" || !in.RequirePreflight ||
+	targetOS, osLabel, contractID := "linux", "linux", ManagedQueuedWorkflowContractID
+	if ownerTrustedDarwin {
+		targetOS, osLabel, contractID = "darwin", "macOS", OwnerTrustedDarwinQueuedWorkflowContractID
+		if in.Architecture != "arm64" || in.Event != "push" || in.Ref != "refs/heads/main" || in.ExpectedHeadSHA == strings.Repeat("0", 40) ||
+			!slices.Equal(in.RequiredRuntimeCaps, []string{"github-actions-runner"}) || len(in.ArtifactPaths) != 0 {
+			return fail()
+		}
+	}
+	if in.Mode != "attach_to_queued" || in.OS != targetOS || !in.RequirePreflight ||
 		!approvedEnvironment.MatchString(in.Environment) || !approvedOrganization.MatchString(in.Organization) ||
 		!approvedStringLength(in.WorkerID, 1, 256) || strings.TrimSpace(in.WorkerID) != in.WorkerID ||
 		!approvedStringLength(in.TaskID, 1, 256) || strings.TrimSpace(in.TaskID) != in.TaskID ||
@@ -125,7 +150,7 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 		return fail()
 	}
 	environment := strings.ToLower(in.Environment)
-	name := "wfc-" + environment + "-ghp-linux-" + worker + "-" + task
+	name := "wfc-" + environment + "-ghp-" + targetOS + "-" + worker + "-" + task
 	// Architecture is derived from the qualified execution profile; the
 	// worker must compare it to the actual package/runtime architecture.
 	var archLabel string
@@ -137,7 +162,7 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 	default:
 		return fail()
 	}
-	labels := []string{"self-hosted", "linux", name, "wfc-ghp-" + environment, "wfc-ghp-ephemeral", archLabel}
+	labels := []string{"self-hosted", osLabel, name, "wfc-ghp-" + environment, "wfc-ghp-ephemeral", archLabel}
 	if !exactRunnerObservationLabels(labels, labels) {
 		return fail()
 	}
@@ -148,18 +173,23 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 			known[runnerObservationLabelKey(l)] = true
 		}
 	}
-	selfHosted := false
+	selfHosted, macOS, arm64 := false, false, false
 	for i, l := range target.Labels {
 		key := runnerObservationLabelKey(l)
 		if !known[key] {
 			return fail()
 		}
-		if key == "self-hosted" {
+		switch key {
+		case "self-hosted":
 			selfHosted = true
+		case "macos":
+			macOS = true
+		case "arm64":
+			arm64 = true
 		}
 		target.Labels[i] = key
 	}
-	if !selfHosted {
+	if !selfHosted || ownerTrustedDarwin && (!macOS || !arm64) {
 		return fail()
 	}
 	slices.Sort(target.Labels)
@@ -169,7 +199,7 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 	if err != nil {
 		return fail()
 	}
-	digest := sha256.Sum256(append([]byte(ManagedQueuedWorkflowContractID+"\x00"), identity...))
+	digest := sha256.Sum256(append([]byte(contractID+"\x00"), identity...))
 	compiled.RequestDigest = hex.EncodeToString(digest[:])
 	return compiled, nil
 }
