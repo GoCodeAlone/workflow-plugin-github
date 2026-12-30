@@ -23,11 +23,19 @@ func TestReleaseRequiresExactNativeCapabilityBinary(t *testing.T) {
 	}
 	const archiveMarker = "      - name: Verify shipped plugin.json carries tag (post-build)\n        run: |\n"
 	const nativeMarker = "      - name: Verify capabilities (runtime truth-check)\n        run: |\n"
+	const custodyMarker = "      - name: Capture exact draft asset custody\n"
+	const receiptMarker = "      - name: Upload exact draft custody receipt\n"
+	const runID = "12345"
+	const runAttempt = "1"
+	const releaseDirName = "workflow-plugin-github-release-verify-" + runID + "-" + runAttempt
 	workflow := string(data)
 	if strings.Count(workflow, archiveMarker) != 1 || strings.Count(workflow, nativeMarker) != 1 ||
+		strings.Count(workflow, custodyMarker) != 1 || strings.Count(workflow, receiptMarker) != 1 ||
 		strings.Index(workflow, archiveMarker) >= strings.Index(workflow, nativeMarker) ||
-		strings.Index(workflow, nativeMarker) >= strings.Index(workflow, "      - name: Publish release") {
-		t.Fatal("native capability verification must follow shipped manifest validation and precede publication")
+		strings.Index(workflow, nativeMarker) >= strings.Index(workflow, custodyMarker) ||
+		strings.Index(workflow, custodyMarker) >= strings.Index(workflow, receiptMarker) ||
+		strings.Contains(workflow, "gh release edit") {
+		t.Fatal("native capability verification must follow shipped manifest validation and precede draft custody and receipt, without automatic publication")
 	}
 	step := func(marker string) string {
 		_, after, _ := strings.Cut(workflow, marker)
@@ -111,7 +119,7 @@ case "$1:$2" in
   printf 'validated\n' >> "$TEST_SEQUENCE"
   ;;
  plugin:verify-capabilities)
-  [ "$3" = --binary ] && [ "$5" = "$RUNNER_TEMP/workflow-plugin-github-release-verify" ]
+  [ "$3" = --binary ] && [ "$5" = "$RUNNER_TEMP/workflow-plugin-github-release-verify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]
   [ "$(cat "$TEST_SEQUENCE")" = validated ]
   printf '%s\n' "$*" > "$TEST_RECEIPT"
   jq -e --arg tag "${GITHUB_REF_NAME#v}" '.name=="workflow-plugin-github" and .version==$tag' "$5/plugin.json" >/dev/null
@@ -296,17 +304,17 @@ exec "$TEST_ARCHIVE_VALIDATOR" "$3" "$4"
 			defer stop()
 			cmd := exec.CommandContext(ctx, bash, "-c", script)
 			cmd.Dir = work
-			cmd.Env = []string{"PATH=" + filepath.Join(work, "bin") + ":" + filepath.Dir(jq) + ":/usr/bin:/bin", "TEST_RECEIPT=" + receipt, "TEST_MODE=" + name, "TEST_ARCHIVE_VALIDATOR=" + validator, "TEST_SEQUENCE=" + filepath.Join(work, "sequence"), "RUNNER_TEMP=" + work, "GITHUB_REF_NAME=v1.1.2"}
+			cmd.Env = []string{"PATH=" + filepath.Join(work, "bin") + ":" + filepath.Dir(jq) + ":/usr/bin:/bin", "TEST_RECEIPT=" + receipt, "TEST_MODE=" + name, "TEST_ARCHIVE_VALIDATOR=" + validator, "TEST_SEQUENCE=" + filepath.Join(work, "sequence"), "RUNNER_TEMP=" + work, "GITHUB_REF_NAME=v1.1.2", "GITHUB_RUN_ID=" + runID, "GITHUB_RUN_ATTEMPT=" + runAttempt}
 			output, runErr := cmd.CombinedOutput()
 			got, receiptErr := os.ReadFile(receipt)
 			switch name {
 			case "normal", "arm64", "prefix-decoy":
-				if runErr != nil || receiptErr != nil || string(got) != "plugin verify-capabilities --binary "+path+" "+filepath.Join(work, "workflow-plugin-github-release-verify")+"\n" {
+				if runErr != nil || receiptErr != nil || string(got) != "plugin verify-capabilities --binary "+path+" "+filepath.Join(work, releaseDirName)+"\n" {
 					t.Fatalf("valid native plugin was not verified exactly: err=%v receipt=%q output=%s", runErr, got, output)
 				}
 			case "verifier-failure", "wrong-runtime-version":
 				if runErr == nil || receiptErr != nil {
-					t.Fatal("verifier failure did not prevent publication")
+					t.Fatal("verifier failure did not prevent draft custody")
 				}
 			default:
 				if runErr == nil || !os.IsNotExist(receiptErr) {
@@ -315,7 +323,7 @@ exec "$TEST_ARCHIVE_VALIDATOR" "$3" "$4"
 			}
 			switch name {
 			case "duplicate-manifest", "duplicate-native", "alias-manifest", "unsafe-member", "link-member", "hardlink-member", "missing-member", "extra-member", "directory-member":
-				if _, err := os.Stat(filepath.Join(work, "workflow-plugin-github-release-verify")); !os.IsNotExist(err) {
+				if _, err := os.Stat(filepath.Join(work, releaseDirName)); !os.IsNotExist(err) {
 					t.Fatal("invalid archive was extracted before inventory refusal")
 				}
 			}
