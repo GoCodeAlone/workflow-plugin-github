@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -229,4 +230,105 @@ func TestOwnerTrustedDarwinOfficialArchive(t *testing.T) {
 	// Exact upstream archive and executable identity, real package entry
 	// preparation/READY and invalid handoff refusal only. No signed Compute
 	// component or real JIT/runner execution is claimed.
+}
+
+func TestOwnerTrustedDarwinOfficialLinkMaterialization(t *testing.T) {
+	expected := ownerTrustedDarwinOfficialLinks()
+	for _, mode := range []string{"exact_six", "nonofficial", "wrong_target", "escaping_target", "unknown_link", "hardlink", "missing_link", "missing_target", "target_link_chain", "target_case_alias", "target_nonexecutable", "target_wrong_size", "link_parent_collision"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, attempt := nativeRunnerTestRoots(t)
+			members := []nativeRunnerTestMember{
+				{header: tar.Header{Name: "bin/Runner.Listener", Typeflag: tar.TypeReg, Mode: 0755}, data: []byte("inert listener header")},
+				{header: tar.Header{Name: "externals/node20/bin/", Typeflag: tar.TypeDir, Mode: 0755}},
+				{header: tar.Header{Name: "externals/node24/bin/", Typeflag: tar.TypeDir, Mode: 0755}},
+			}
+			for i, v := range expected {
+				if i == 0 && mode == "missing_link" {
+					continue
+				}
+				h := tar.Header{Name: v.name, Linkname: v.target, Typeflag: tar.TypeSymlink, Mode: 0777}
+				if i == 0 {
+					switch mode {
+					case "wrong_target":
+						h.Linkname = "../lib/node_modules/other.js"
+					case "escaping_target":
+						h.Linkname = "../../../../../../outside"
+					case "unknown_link":
+						h.Name = "externals/node20/bin/unreviewed"
+					case "hardlink":
+						h.Typeflag = tar.TypeLink
+					}
+				}
+				members = append(members, nativeRunnerTestMember{header: h})
+			}
+			// Links deliberately precede their regular targets in the tar.
+			for i, v := range expected {
+				if i == 0 && mode == "missing_target" {
+					continue
+				}
+				target := path.Join(path.Dir(v.name), v.target)
+				h := tar.Header{Name: target, Typeflag: tar.TypeReg, Mode: 0755}
+				data := bytes.Repeat([]byte("x"), int(v.targetBytes))
+				if i == 0 {
+					switch mode {
+					case "target_link_chain":
+						h.Typeflag, h.Linkname, data = tar.TypeSymlink, "other.js", nil
+					case "target_case_alias":
+						h.Name = path.Join(path.Dir(target), strings.ToUpper(path.Base(target)))
+					case "target_nonexecutable":
+						h.Mode = 0644
+					case "target_wrong_size":
+						data = append(data, 'x')
+					}
+				}
+				members = append(members, nativeRunnerTestMember{header: h, data: data})
+			}
+			if mode == "link_parent_collision" {
+				members = append(members, nativeRunnerTestMember{header: tar.Header{Name: expected[0].name + "/child", Typeflag: tar.TypeReg, Mode: 0644}, data: []byte("bad")})
+			}
+			archive, identity := nativeRunnerTestArchive(t, dir, members, nil)
+			ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			f, _, err := openOwnerTrustedDarwinArchive(ctx, archive, identity)
+			if err != nil {
+				t.Fatal("fixture archive custody")
+			}
+			defer f.Close()
+			// The private scanner exercises the reviewed shape using inert
+			// synthetic bytes. Public preparation enables this exception only
+			// for the exact actual official identity, never these fixtures.
+			err = scanOwnerTrustedDarwinArchive(ctx, f, nil, mode != "nonofficial")
+			if mode != "exact_six" {
+				if err == nil {
+					t.Fatal("invalid official link inventory accepted")
+				}
+				entries, err := os.ReadDir(attempt)
+				if err != nil || len(entries) != 0 {
+					t.Fatal("rejected inventory wrote before refusal")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("exact six-link shape refused")
+			}
+			root, err := os.OpenRoot(attempt)
+			if err != nil {
+				t.Fatal("owned root unavailable")
+			}
+			defer root.Close()
+			if err := scanOwnerTrustedDarwinArchive(ctx, f, root, true); err != nil {
+				t.Fatalf("exact six-link materialization refused: %v", err)
+			}
+			for _, v := range expected {
+				target := path.Join(path.Dir(v.name), v.target)
+				got, err := root.Readlink(v.name)
+				info, targetErr := root.Lstat(target)
+				linkInfo, linkErr := root.Stat(v.name)
+				if err != nil || got != v.target || targetErr != nil || linkErr != nil || !info.Mode().IsRegular() ||
+					info.Size() != v.targetBytes || !os.SameFile(info, linkInfo) {
+					t.Fatal("exact link no longer resolves to its direct regular target")
+				}
+			}
+		})
+	}
 }

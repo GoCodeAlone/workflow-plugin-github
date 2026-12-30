@@ -97,7 +97,8 @@ func prepareOwnerTrustedDarwinPackageWithIdentity(ctx context.Context, archive, 
 	defer f.Close()
 	// Complete read-only validation before creating even the first attempt
 	// directory. Reuse exactly the same held archive descriptor for extraction.
-	if err := scanOwnerTrustedDarwinArchive(ctx, f, nil); err != nil {
+	officialLinks := identity == ownerTrustedDarwinOfficialArchive()
+	if err := scanOwnerTrustedDarwinArchive(ctx, f, nil, officialLinks); err != nil {
 		return ownerTrustedDarwinListenerConfig{}, err
 	}
 	if !sameOwnerTrustedDarwinArchive(ctx, f, archive, stat, identity) {
@@ -134,7 +135,7 @@ func prepareOwnerTrustedDarwinPackageWithIdentity(ctx context.Context, archive, 
 	defer runnerRoot.Close()
 	// Partial private materialization remains in the exact owner's
 	// quarantine. Never delete or retry an uncertain workspace here.
-	if err := scanOwnerTrustedDarwinArchive(ctx, f, runnerRoot); err != nil {
+	if err := scanOwnerTrustedDarwinArchive(ctx, f, runnerRoot, officialLinks); err != nil {
 		return ownerTrustedDarwinListenerConfig{}, err
 	}
 	if !sameOwnerTrustedDarwinArchive(ctx, f, archive, stat, identity) {
@@ -198,12 +199,33 @@ func sameOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, name string,
 		unix.Fstat(int(f.Fd()), &current) == nil && unix.Lstat(name, &named) == nil && same(expected, current) && same(current, named)
 }
 
-// Use the existing release archive verifier's regular-file, no-link,
-// timestamp-only metadata and zero-padding discipline. The official runner
-// distribution has its own inventory, not the plugin release archive's fixed
-// file list. Reject case-fold aliases and parent/file collisions before
-// materialization because Darwin filesystems are commonly case-insensitive.
-func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Root) error {
+type ownerTrustedDarwinArchiveLink struct {
+	name, target string
+	targetBytes  int64
+}
+
+// The exact checksum-pinned upstream v2.338.2 osx-arm64 asset has these six
+// Node tool links, each to a direct regular executable member. No link chain,
+// directory link, hardlink, generic relative link, or alternate target is
+// supported. This exception is only enabled for the exact official identity.
+func ownerTrustedDarwinOfficialLinks() []ownerTrustedDarwinArchiveLink {
+	var links []ownerTrustedDarwinArchiveLink
+	for _, node := range []string{"node20", "node24"} {
+		prefix := "externals/" + node + "/bin/"
+		links = append(links,
+			ownerTrustedDarwinArchiveLink{prefix + "corepack", "../lib/node_modules/corepack/dist/corepack.js", 174},
+			ownerTrustedDarwinArchiveLink{prefix + "npx", "../lib/node_modules/npm/bin/npx-cli.js", 2921},
+			ownerTrustedDarwinArchiveLink{prefix + "npm", "../lib/node_modules/npm/bin/npm-cli.js", 54},
+		)
+	}
+	return links
+}
+
+// Use the existing release archive verifier's regular-file, timestamp-only
+// metadata and zero-padding discipline. Reject case-fold aliases and
+// parent/file collisions; only the complete exact official link set is
+// admitted after the entire census, never during regular-file materialization.
+func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Root, officialLinks bool) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return ownerTrustedDarwinPackageStage("archive_seek")
 	}
@@ -218,6 +240,9 @@ func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Roo
 	seen := map[string]string{}
 	dirs := map[string]string{}
 	files := map[string]bool{}
+	regularExecutables := map[string]int64{}
+	links := map[string]string{}
+	expectedLinks := ownerTrustedDarwinOfficialLinks()
 	var total int64
 	count := 0
 	rootSeen, listenerSeen := false, false
@@ -239,11 +264,12 @@ func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Roo
 		if h.Mode&07000 != 0 {
 			return ownerTrustedDarwinPackageStage("member_special_mode")
 		}
-		if h.Linkname != "" {
+		isLink := h.Typeflag == tar.TypeSymlink
+		if (!isLink && h.Linkname != "") || (isLink && (!officialLinks || h.Linkname == "" || h.Size != 0)) {
 			return ownerTrustedDarwinPackageStage("member_link")
 		}
 		isDir := h.Typeflag == tar.TypeDir
-		if !isDir && h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+		if !isDir && !isLink && h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
 			return ownerTrustedDarwinPackageStage("member_type")
 		}
 		for key := range h.PAXRecords {
@@ -293,7 +319,24 @@ func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Roo
 			return ownerTrustedDarwinPackageStage("file_collision_or_total_limit")
 		}
 		files[key] = true
+		if isLink {
+			matched := false
+			for _, expected := range expectedLinks {
+				if name == expected.name && h.Linkname == expected.target {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return ownerTrustedDarwinPackageStage("member_link")
+			}
+			links[name] = h.Linkname
+			continue
+		}
 		total += h.Size
+		if h.Mode&0111 != 0 {
+			regularExecutables[name] = h.Size
+		}
 		if name == "bin/Runner.Listener" {
 			if h.Size == 0 || h.Mode&0111 == 0 {
 				return ownerTrustedDarwinPackageStage("listener_header")
@@ -328,6 +371,18 @@ func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Roo
 	if !listenerSeen {
 		return ownerTrustedDarwinPackageStage("listener_missing")
 	}
+	if officialLinks {
+		if len(links) != len(expectedLinks) {
+			return ownerTrustedDarwinPackageStage("official_link_inventory")
+		}
+		for _, expected := range expectedLinks {
+			target := path.Join(path.Dir(expected.name), expected.target)
+			if links[expected.name] != expected.target || !validOwnerTrustedDarwinMember(target) ||
+				regularExecutables[target] != expected.targetBytes {
+				return ownerTrustedDarwinPackageStage("official_link_target")
+			}
+		}
+	}
 	// Finish the gzip checksum and refuse nonzero or excessive tar padding,
 	// concatenated gzip streams and bytes outside the sole gzip stream.
 	var pad [4096]byte
@@ -356,7 +411,55 @@ func scanOwnerTrustedDarwinArchive(ctx context.Context, f *os.File, root *os.Roo
 	if ctx.Err() != nil {
 		return ownerTrustedDarwinPackageStage("scan_context")
 	}
+	if officialLinks && root != nil {
+		// All nonlinks have been exclusively materialized; the complete
+		// archive/member graph and gzip trailer have been validated. The
+		// exact fixed symlinks are created last, never followed for writes.
+		for _, expected := range expectedLinks {
+			if ctx.Err() != nil || !materializeOwnerTrustedDarwinOfficialLink(root, expected) {
+				return ownerTrustedDarwinPackageStage("official_link_materialize")
+			}
+		}
+	}
 	return nil
+}
+
+func ownerTrustedDarwinNoLinkParents(root *os.Root, name string) bool {
+	parent := path.Dir(name)
+	if parent == "." {
+		return true
+	}
+	current := ""
+	for _, part := range strings.Split(parent, "/") {
+		current = path.Join(current, part)
+		info, err := root.Lstat(current)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func materializeOwnerTrustedDarwinOfficialLink(root *os.Root, expected ownerTrustedDarwinArchiveLink) bool {
+	target := path.Join(path.Dir(expected.name), expected.target)
+	if !validOwnerTrustedDarwinMember(target) || !ownerTrustedDarwinNoLinkParents(root, expected.name) ||
+		!ownerTrustedDarwinNoLinkParents(root, target) {
+		return false
+	}
+	targetInfo, err := root.Lstat(target)
+	if err != nil || !targetInfo.Mode().IsRegular() || targetInfo.Mode().Perm() != 0700 || targetInfo.Size() != expected.targetBytes {
+		return false
+	}
+	if root.Symlink(expected.target, expected.name) != nil {
+		return false
+	}
+	linkInfo, linkErr := root.Lstat(expected.name)
+	linkText, readErr := root.Readlink(expected.name)
+	resolved, resolveErr := root.Stat(expected.name)
+	currentTarget, targetErr := root.Lstat(target)
+	return linkErr == nil && linkInfo.Mode()&os.ModeSymlink != 0 && readErr == nil && linkText == expected.target &&
+		resolveErr == nil && targetErr == nil && currentTarget.Mode().IsRegular() &&
+		os.SameFile(targetInfo, currentTarget) && os.SameFile(targetInfo, resolved)
 }
 
 func validOwnerTrustedDarwinMember(name string) bool {

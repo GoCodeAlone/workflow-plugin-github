@@ -35,6 +35,9 @@ type ownerTrustedDarwinProcessResult struct {
 
 var errOwnerTrustedDarwinProcess = errors.New("owner-trusted native runner custody unknown")
 
+// XNU's SZOMB is the exited direct child awaiting its parent's collection.
+const ownerTrustedDarwinZombie = 5
+
 // The caller must own the fresh, independently verified runner distribution
 // and private attempt HOME/TMPDIR, and must bind its signed package and JIT
 // handoff before entering this function. Never accept a workload command,
@@ -244,13 +247,24 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 		_ = p.cmd.Process.Kill()
 		return result, errOwnerTrustedDarwinProcess
 	}
-	// The leader has not been reaped, and its exact group is owner-checked.
-	// Cooperating owner scope only; never signal a recycled group after Wait.
-	err := unix.Kill(-pid, unix.SIGKILL)
-	if err != nil && !errors.Is(err, unix.ESRCH) {
-		result.custodyStage = "group_signal"
-		_ = p.cmd.Process.Kill()
+	// A positively observed zombie-only group has no running member to
+	// terminate. Darwin may refuse a group signal when only the unreaped
+	// zombie remains. This is NOT an interpretation of a signal error as
+	// success: require both exact zombie identity and positive sole-leader
+	// census before omitting the otherwise-required group signal.
+	alreadyTerminal := current.Proc.P_stat == ownerTrustedDarwinZombie && obs.group(pid, true)
+	if ctx.Err() != nil {
 		return result, errOwnerTrustedDarwinProcess
+	}
+	if !alreadyTerminal {
+		// The leader has not been reaped, and its exact group is owner-checked.
+		// Cooperating owner scope only; never signal a recycled group after Wait.
+		err := unix.Kill(-pid, unix.SIGKILL)
+		if err != nil && !errors.Is(err, unix.ESRCH) {
+			result.custodyStage = "group_signal"
+			_ = p.cmd.Process.Kill()
+			return result, errOwnerTrustedDarwinProcess
+		}
 	}
 	if !ownerTrustedDarwinWaitExit(ctx, pid, p.witness, obs.leader) {
 		result.custodyStage = "terminal_identity"
@@ -339,13 +353,12 @@ func ownerTrustedDarwinObserveLeader(ctx context.Context, pid int, witness *unix
 func ownerTrustedDarwinWaitExit(ctx context.Context, pid int, witness *unix.KinfoProc, leader func(int) (*unix.KinfoProc, bool)) bool {
 	// XNU defines SZOMB = 5: awaiting collection by parent. kern.proc.pid
 	// includes zombies. A missing observation is never interpreted as exit.
-	const zombie = 5
 	for ctx.Err() == nil {
 		p, ok := ownerTrustedDarwinObserveLeader(ctx, pid, witness, leader)
 		if !ok {
 			return false
 		}
-		if p.Proc.P_stat == zombie {
+		if p.Proc.P_stat == ownerTrustedDarwinZombie {
 			return true
 		}
 		select {
