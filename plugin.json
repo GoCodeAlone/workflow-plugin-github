@@ -494,7 +494,7 @@
                 {"key": "owner", "type": "string", "description": "GitHub repository owner", "required": true},
                 {"key": "repo", "type": "string", "description": "GitHub repository name", "required": true},
                 {"key": "ref", "type": "string", "description": "Branch, tag, or SHA to deploy", "defaultValue": "main"},
-                {"key": "environment", "type": "string", "description": "Target deployment environment", "defaultValue": "production"},
+                {"key": "environment", "type": "string", "description": "Explicit target deployment environment; required after template resolution", "required": true},
                 {"key": "description", "type": "string", "description": "Deployment description"},
                 {"key": "auto_merge", "type": "boolean", "description": "Auto-merge the default branch before deploying", "defaultValue": false},
                 {"key": "token", "type": "string", "description": "GitHub personal access token", "required": true, "sensitive": true}
