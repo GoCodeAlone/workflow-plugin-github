@@ -19,6 +19,18 @@ const ManagedQueuedWorkflowContractID = "github.runner_provider.managed_attach.v
 // runner, workspace or execution authority and is not a protected sandbox.
 const OwnerTrustedDarwinQueuedWorkflowContractID = "github.runner_provider.owner_trusted_darwin_attach.v1"
 
+// OwnerTrustedWindowsQueuedWorkflowContractID is the distinct owner-trusted
+// Windows AMD64 profile. As with Darwin, this compiler grants no authority.
+const OwnerTrustedWindowsQueuedWorkflowContractID = "github.runner_provider.owner_trusted_windows_attach.v1"
+
+type managedQueuedProfile uint8
+
+const (
+	managedQueuedLinux managedQueuedProfile = iota
+	managedQueuedDarwin
+	managedQueuedWindows
+)
+
 var ErrManagedQueuedWorkflowInput = errors.New("managed queued workflow input refused")
 
 // ManagedQueuedWorkflow binds an already-authorized queued identity to its
@@ -64,7 +76,7 @@ type managedQueuedInput struct {
 // signed worker package, only for the explicit managed-attach contract. Strict
 // fields and domain-separated digest do not alter old approved-dispatch hashes.
 func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error) {
-	return compileManagedQueuedWorkflowInput(raw, false)
+	return compileManagedQueuedWorkflowInput(raw, managedQueuedLinux)
 }
 
 // CompileOwnerTrustedDarwinQueuedWorkflowInput accepts only Darwin ARM64,
@@ -72,10 +84,16 @@ func CompileManagedQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error
 // separate reviewed contract and independent same-repository head observation
 // remain the caller's responsibility. Never use this as a fallback.
 func CompileOwnerTrustedDarwinQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error) {
-	return compileManagedQueuedWorkflowInput(raw, true)
+	return compileManagedQueuedWorkflowInput(raw, managedQueuedDarwin)
 }
 
-func compileManagedQueuedWorkflowInput(raw []byte, ownerTrustedDarwin bool) (ManagedQueuedWorkflow, error) {
+// CompileOwnerTrustedWindowsQueuedWorkflowInput accepts only the explicit
+// owner-trusted Windows AMD64 main-push profile. Never use as a fallback.
+func CompileOwnerTrustedWindowsQueuedWorkflowInput(raw []byte) (ManagedQueuedWorkflow, error) {
+	return compileManagedQueuedWorkflowInput(raw, managedQueuedWindows)
+}
+
+func compileManagedQueuedWorkflowInput(raw []byte, profile managedQueuedProfile) (ManagedQueuedWorkflow, error) {
 	fail := func() (ManagedQueuedWorkflow, error) { return ManagedQueuedWorkflow{}, ErrManagedQueuedWorkflowInput }
 	if len(raw) == 0 || len(raw) > 64<<10 || !utf8.Valid(raw) {
 		return fail()
@@ -105,9 +123,20 @@ func compileManagedQueuedWorkflowInput(raw []byte, ownerTrustedDarwin bool) (Man
 		return fail()
 	}
 	targetOS, osLabel, contractID := "linux", "linux", ManagedQueuedWorkflowContractID
-	if ownerTrustedDarwin {
+	nativeArch := ""
+	switch profile {
+	case managedQueuedLinux:
+	case managedQueuedDarwin:
 		targetOS, osLabel, contractID = "darwin", "macOS", OwnerTrustedDarwinQueuedWorkflowContractID
-		if in.Architecture != "arm64" || in.Event != "push" || in.Ref != "refs/heads/main" || in.ExpectedHeadSHA == strings.Repeat("0", 40) ||
+		nativeArch = "arm64"
+	case managedQueuedWindows:
+		targetOS, osLabel, contractID = "windows", "Windows", OwnerTrustedWindowsQueuedWorkflowContractID
+		nativeArch = "amd64"
+	default:
+		return fail()
+	}
+	if nativeArch != "" {
+		if in.Architecture != nativeArch || in.Event != "push" || in.Ref != "refs/heads/main" || in.ExpectedHeadSHA == strings.Repeat("0", 40) ||
 			!slices.Equal(in.RequiredRuntimeCaps, []string{"github-actions-runner"}) || len(in.ArtifactPaths) != 0 {
 			return fail()
 		}
@@ -173,7 +202,7 @@ func compileManagedQueuedWorkflowInput(raw []byte, ownerTrustedDarwin bool) (Man
 			known[runnerObservationLabelKey(l)] = true
 		}
 	}
-	selfHosted, macOS, arm64 := false, false, false
+	selfHosted, nativeOSLabel, nativeArchLabel := false, false, false
 	for i, l := range target.Labels {
 		key := runnerObservationLabelKey(l)
 		if !known[key] {
@@ -182,14 +211,14 @@ func compileManagedQueuedWorkflowInput(raw []byte, ownerTrustedDarwin bool) (Man
 		switch key {
 		case "self-hosted":
 			selfHosted = true
-		case "macos":
-			macOS = true
-		case "arm64":
-			arm64 = true
+		case runnerObservationLabelKey(osLabel):
+			nativeOSLabel = true
+		case runnerObservationLabelKey(archLabel):
+			nativeArchLabel = true
 		}
 		target.Labels[i] = key
 	}
-	if !selfHosted || ownerTrustedDarwin && (!macOS || !arm64) {
+	if !selfHosted || nativeArch != "" && (!nativeOSLabel || !nativeArchLabel) {
 		return fail()
 	}
 	slices.Sort(target.Labels)

@@ -76,7 +76,7 @@ func (c *ManagedQueuedCreate) CensusCompatible(ctx context.Context) (ManagedComp
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	compiled, err := CompileManagedQueuedWorkflowInput(c.raw)
+	compiled, err := c.profile.compile(c.raw)
 	if err != nil {
 		return zero, ErrQueuedDemandUncertain
 	}
