@@ -251,6 +251,78 @@ func TestOwnerTrustedWindowsPreparedPackageNative(t *testing.T) {
 			}
 		}
 	})
+	t.Run("explicit_owner_create_and_collision", func(t *testing.T) {
+		attempt := ownerTrustedWindowsFixtureDirectory(t, parent, "explicit-owner", true)
+		held, err := ownerTrustedWindowsOpenChain(attempt)
+		if err != nil || len(held) == 0 {
+			t.Fatal("private attempt not held")
+		}
+		defer func() {
+			if err := closeOwnerTrustedWindowsDirectoryChain(held); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := newOwnerTrustedWindowsMaterializer(held[len(held)-1], user.User.Sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		chain, err := m.directoryChain(ctx, "runner/bin")
+		if err != nil || len(chain) != 2 {
+			t.Fatal("explicit owner directory creation refused")
+		}
+		defer func() {
+			if err := closeOwnerTrustedWindowsDirectoryChain(chain); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		for _, dir := range chain {
+			if !ownerTrustedWindowsPrivateACL(dir, user.User.Sid, true) {
+				t.Fatal("created directory lacks exact owner/protected inheritable DACL")
+			}
+		}
+		out, err := m.createFile(chain[1], "fixture.exe")
+		if err != nil {
+			t.Fatal("explicit owner file creation refused")
+		}
+		if !ownerTrustedWindowsPrivateACLMode(out, user.User.Sid, true, false) {
+			_ = out.Close()
+			t.Fatal("created file lacks exact owner/protected DACL")
+		}
+		_, writeErr := out.WriteString("original")
+		if closeErr := out.Close(); writeErr != nil || closeErr != nil {
+			t.Fatal("owned file write/close refused")
+		}
+		if replacement, err := m.createFile(chain[1], "fixture.exe"); err == nil || replacement != nil {
+			if replacement != nil {
+				_ = replacement.Close()
+			}
+			t.Fatal("exclusive creation replaced an existing file")
+		}
+		got, err := os.ReadFile(filepath.Join(attempt, "runner", "bin", "fixture.exe"))
+		if err != nil || string(got) != "original" {
+			t.Fatal("exclusive collision modified original")
+		}
+		// Unknown preexisting directory, even with the expected owner/DACL,
+		// is not silently adopted by this materializer.
+		ownerTrustedWindowsFixtureDirectory(t, attempt, "foreign-dir", true)
+		if foreign, err := m.directoryChain(ctx, "foreign-dir"); err == nil || len(foreign) != 0 {
+			_ = closeOwnerTrustedWindowsDirectoryChain(foreign)
+			t.Fatal("foreign directory was silently adopted")
+		}
+		reopened, err := m.directoryChain(ctx, "runner/bin")
+		if err != nil || len(reopened) != 2 {
+			t.Fatal("exact known directory chain did not reopen")
+		}
+		if err := closeOwnerTrustedWindowsDirectoryChain(reopened); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("broad_owner_acl", func(t *testing.T) {
 		attempt := ownerTrustedWindowsFixtureDirectory(t, parent, "broad", false)
 		got, err := run(archive, attempt, digest)
