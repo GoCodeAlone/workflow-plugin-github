@@ -153,6 +153,10 @@ func parseAgentConfirmed(e dynamicProviderEnvelope, now time.Time) (agentConfirm
 }
 
 func parseAgentConfirmedForMode(e dynamicProviderEnvelope, now time.Time, ownerTrustedDarwin bool) (agentConfirmedLaunch, error) {
+	return parseAgentConfirmedForProfile(e, now, nativeRunnerProfileForDarwin(ownerTrustedDarwin))
+}
+
+func parseAgentConfirmedForProfile(e dynamicProviderEnvelope, now time.Time, profile nativeRunnerProfile) (agentConfirmedLaunch, error) {
 	refuse := func() (agentConfirmedLaunch, error) { return agentConfirmedLaunch{}, errAgentConfirmedRecord }
 	var r agentConfirmedRecord
 	var b agentConfirmedBinding
@@ -165,24 +169,24 @@ func parseAgentConfirmedForMode(e dynamicProviderEnvelope, now time.Time, ownerT
 		return refuse()
 	}
 	// Retain existing schema/approved-head/request validation; no legacy sidecar.
-	if e.validateForMode(ownerTrustedDarwin) != nil {
+	if e.validateForProfile(profile) != nil {
 		return refuse()
 	}
 	var configKeys map[string]json.RawMessage
 	if decodeAgentObject(b.ProviderConfig, &configKeys, "plugin_id", "provider_id", "contract_id", "version", "config_ref", "config_digest") != nil {
 		return refuse()
 	}
-	bc, err := decodeProviderConfigForMode(b.ProviderConfig, ownerTrustedDarwin)
+	bc, err := decodeProviderConfigForProfile(b.ProviderConfig, profile)
 	if err != nil {
 		return refuse()
 	}
-	ec, err := decodeProviderConfigForMode(e.ProviderConfig, ownerTrustedDarwin)
+	ec, err := decodeProviderConfigForProfile(e.ProviderConfig, profile)
 	if err != nil || bc != ec {
 		return refuse()
 	}
 	var req internal.EphemeralRunnerJobRequest
 	var spec internal.EphemeralRunnerJobSpec
-	if ownerTrustedDarwin || ec.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
+	if profile != nativeRunnerLegacy || ec.ContractID == providercontract.GitHubRunnerManagedAttachContractID {
 		// New attach never accepts caller-selected sidecar authority. The
 		// released compiler binds the job, registration inventory and launch
 		// parameters to the same digest independently computed by the server.
@@ -191,10 +195,11 @@ func parseAgentConfirmedForMode(e dynamicProviderEnvelope, now time.Time, ownerT
 		}
 		compile := runnerapi.CompileManagedQueuedWorkflowInput
 		targetOS := "linux"
-		if ownerTrustedDarwin {
-			compile = runnerapi.CompileOwnerTrustedDarwinQueuedWorkflowInput
-			targetOS = "darwin"
-			if runtime.GOOS != targetOS || runtime.GOARCH != "arm64" {
+		if profile != nativeRunnerLegacy {
+			var arch, contract string
+			var ok bool
+			compile, targetOS, arch, contract, ok = profile.compiler()
+			if !ok || ec.ContractID != contract || runtime.GOOS != targetOS || runtime.GOARCH != arch {
 				return refuse()
 			}
 		}
@@ -208,7 +213,7 @@ func parseAgentConfirmedForMode(e dynamicProviderEnvelope, now time.Time, ownerT
 			RequirePreflight: true, TimeoutSeconds: compiled.Spec.TimeoutSeconds, RequiredRuntimeCaps: compiled.Spec.RequiredRuntimeCaps,
 			ArtifactPaths: compiled.Spec.ArtifactPaths,
 		}
-		if ownerTrustedDarwin {
+		if profile != nativeRunnerLegacy {
 			req.ExpectedHeadSHA = compiled.Target.HeadSHA
 			req.ExpectedRepositoryID = compiled.Target.RepositoryID
 			req.ExpectedRunnerGroupID = compiled.RunnerGroupID
