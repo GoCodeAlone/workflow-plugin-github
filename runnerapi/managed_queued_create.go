@@ -53,6 +53,7 @@ type ManagedQueuedVerification struct {
 // It never dispatches a workflow or asserts assignment/cleanup authority.
 type ManagedQueuedCreate struct {
 	used         atomic.Bool
+	profile      managedQueuedCreateProfile
 	binding      InstallationBinding
 	raw          []byte
 	policy       ManagedRunnerGroupPolicy
@@ -63,8 +64,65 @@ type ManagedQueuedCreate struct {
 	client       *httpGitHubRunnerClient
 }
 
+type managedQueuedCreateProfile uint8
+
+const (
+	managedQueuedCreateLinux managedQueuedCreateProfile = iota + 1
+	managedQueuedCreateOwnerTrustedDarwin
+	managedQueuedCreateOwnerTrustedWindows
+)
+
+func (profile managedQueuedCreateProfile) compile(raw []byte) (ManagedQueuedWorkflow, error) {
+	switch profile {
+	case managedQueuedCreateLinux:
+		return CompileManagedQueuedWorkflowInput(raw)
+	case managedQueuedCreateOwnerTrustedDarwin:
+		return CompileOwnerTrustedDarwinQueuedWorkflowInput(raw)
+	case managedQueuedCreateOwnerTrustedWindows:
+		return CompileOwnerTrustedWindowsQueuedWorkflowInput(raw)
+	default:
+		return ManagedQueuedWorkflow{}, ErrApprovedCreateRefused
+	}
+}
+
+// Only these explicitly selected native profiles require the owner-trusted
+// main-only group policy domain and a mandatory complete compatible census.
+func (profile managedQueuedCreateProfile) ownerTrustedContract() string {
+	switch profile {
+	case managedQueuedCreateOwnerTrustedDarwin:
+		return OwnerTrustedDarwinQueuedWorkflowContractID
+	case managedQueuedCreateOwnerTrustedWindows:
+		return OwnerTrustedWindowsQueuedWorkflowContractID
+	default:
+		return ""
+	}
+}
+
 func NewManagedQueuedCreate(binding InstallationBinding, raw []byte, policy ManagedRunnerGroupPolicy, resolve InstallationCredentialResolver, transport http.RoundTripper) (*ManagedQueuedCreate, error) {
-	compiled, err := CompileManagedQueuedWorkflowInput(raw)
+	return newManagedQueuedCreate(managedQueuedCreateLinux, binding, raw, policy, resolve, transport)
+}
+
+// NewOwnerTrustedDarwinQueuedCreate selects the explicit native main-push
+// contract, never as fallback for a protected Linux job. Every selected
+// workflow policy must be reviewed for owner-trusted main-only execution.
+// The native facade additionally forces a fresh complete compatible census
+// before its single JIT mutation, regardless of the chosen Create method.
+// The caller still owns immutable reviewed source, canonical attempt custody,
+// placement, and verification of actual assignment and completion.
+func NewOwnerTrustedDarwinQueuedCreate(binding InstallationBinding, raw []byte, policy ManagedRunnerGroupPolicy, resolve InstallationCredentialResolver, transport http.RoundTripper) (*ManagedQueuedCreate, error) {
+	return newManagedQueuedCreate(managedQueuedCreateOwnerTrustedDarwin, binding, raw, policy, resolve, transport)
+}
+
+// NewOwnerTrustedWindowsQueuedCreate selects the separate native Windows
+// AMD64 main-push contract. It has the same complete-group, one-use and
+// canonical caller obligations as the Darwin native facade, but a distinct
+// compiler, registration identity and policy authorization domain.
+func NewOwnerTrustedWindowsQueuedCreate(binding InstallationBinding, raw []byte, policy ManagedRunnerGroupPolicy, resolve InstallationCredentialResolver, transport http.RoundTripper) (*ManagedQueuedCreate, error) {
+	return newManagedQueuedCreate(managedQueuedCreateOwnerTrustedWindows, binding, raw, policy, resolve, transport)
+}
+
+func newManagedQueuedCreate(profile managedQueuedCreateProfile, binding InstallationBinding, raw []byte, policy ManagedRunnerGroupPolicy, resolve InstallationCredentialResolver, transport http.RoundTripper) (*ManagedQueuedCreate, error) {
+	compiled, err := profile.compile(raw)
 	if err != nil || !binding.valid() || resolve == nil || transport == nil {
 		return nil, ErrApprovedCreateRefused
 	}
@@ -72,9 +130,23 @@ func NewManagedQueuedCreate(binding InstallationBinding, raw []byte, policy Mana
 	if !ok {
 		return nil, ErrApprovedCreateRefused
 	}
+	if contract := profile.ownerTrustedContract(); contract != "" {
+		// A group can receive any compatible job, not just the selected one.
+		// Refuse a group containing another branch even if the selected job
+		// itself is a main push. Domain-separate its policy authorization.
+		for _, repository := range frozen.Repositories {
+			for _, workflow := range repository.Workflows {
+				if workflow.Ref != "refs/heads/main" {
+					return nil, ErrApprovedCreateRefused
+				}
+			}
+		}
+		sum := sha256.Sum256([]byte(contract + "\x00" + digest))
+		digest = hex.EncodeToString(sum[:])
+	}
 	reader := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	client := &httpGitHubRunnerClient{baseURL: defaultGitHubAPIBaseURL, httpClient: &http.Client{Transport: managedQueuedEvidenceTransport{transport}, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	return &ManagedQueuedCreate{binding: binding, raw: bytes.Clone(raw), policy: frozen, policyDigest: digest, resolve: resolve, transport: transport, reader: reader, client: client}, nil
+	return &ManagedQueuedCreate{profile: profile, binding: binding, raw: bytes.Clone(raw), policy: frozen, policyDigest: digest, resolve: resolve, transport: transport, reader: reader, client: client}, nil
 }
 
 func canonicalManagedGroupPolicy(p ManagedRunnerGroupPolicy, compiled ManagedQueuedWorkflow) (ManagedRunnerGroupPolicy, string, bool) {
@@ -159,7 +231,7 @@ func (c *ManagedQueuedCreate) verify(ctx context.Context) (ManagedQueuedVerifica
 	refuse := func() (ManagedQueuedVerification, InstallationCredential, error) {
 		return ManagedQueuedVerification{}, InstallationCredential{}, ErrApprovedCreateRefused
 	}
-	compiled, err := CompileManagedQueuedWorkflowInput(c.raw)
+	compiled, err := c.profile.compile(c.raw)
 	if err != nil {
 		return refuse()
 	}
@@ -343,7 +415,7 @@ func (c *ManagedQueuedCreate) create(ctx context.Context, requireCompleteCensus 
 	compiled := verified.Compiled
 	bounded, expire := context.WithDeadline(work, cred.expires)
 	defer expire()
-	if requireCompleteCensus {
+	if requireCompleteCensus || c.profile.ownerTrustedContract() != "" {
 		scopes, err := c.compatibleCensusScopes(compiled)
 		if err != nil {
 			return ApprovedCreateResult{}, ErrApprovedCreateRefused

@@ -22,11 +22,32 @@ func TestManagedCompatibleCreateLegacyControl(t *testing.T) {
 
 func testManagedCompatibleCreate(t *testing.T, mode string, guard bool, create censusCreateCall) {
 	t.Helper()
-	raw, err := json.Marshal(managedAttachFixture())
+	testManagedCompatibleCreateProfile(t, mode, guard, managedQueuedCreateLinux, create)
+}
+
+func testManagedCompatibleCreateProfile(t *testing.T, mode string, guard bool, profile managedQueuedCreateProfile, create censusCreateCall) {
+	t.Helper()
+	fixture := managedAttachFixture()
+	compile := CompileManagedQueuedWorkflowInput
+	constructor := NewManagedQueuedCreate
+	switch profile {
+	case managedQueuedCreateLinux:
+	case managedQueuedCreateOwnerTrustedDarwin:
+		fixture = ownerTrustedDarwinFixture()
+		compile = CompileOwnerTrustedDarwinQueuedWorkflowInput
+		constructor = NewOwnerTrustedDarwinQueuedCreate
+	case managedQueuedCreateOwnerTrustedWindows:
+		fixture = ownerTrustedWindowsFixture()
+		compile = CompileOwnerTrustedWindowsQueuedWorkflowInput
+		constructor = NewOwnerTrustedWindowsQueuedCreate
+	default:
+		t.Fatal("unknown profile")
+	}
+	raw, err := json.Marshal(fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiled, err := CompileManagedQueuedWorkflowInput(raw)
+	compiled, err := compile(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +83,11 @@ func testManagedCompatibleCreate(t *testing.T, mode string, guard bool, create c
 		if sibling {
 			repository, id, workflow, path = repo(11, "Example/Zother"), 31, 21, ".github/workflows/check.yml"
 		}
-		return map[string]any{"id": id, "repository": repository, "head_repository": repository, "workflow_id": workflow, "event": "push", "run_attempt": 2, "path": path, "head_branch": "main", "head_sha": strings.Repeat("a", 40), "status": "in_progress", "conclusion": nil}
+		event := "push"
+		if sibling && mode == "late-native-dispatch" {
+			event = "workflow_dispatch"
+		}
+		return map[string]any{"id": id, "repository": repository, "head_repository": repository, "workflow_id": workflow, "event": event, "run_attempt": 2, "path": path, "head_branch": "main", "head_sha": strings.Repeat("a", 40), "status": "in_progress", "conclusion": nil}
 	}
 	job := func(sibling bool, labels []string) map[string]any {
 		id, runID := 40, 30
@@ -132,7 +157,7 @@ func testManagedCompatibleCreate(t *testing.T, mode string, guard bool, create c
 		case "/orgs/example/actions/runners":
 			return reply(map[string]any{"total_count": 0, "runners": []any{}}, http.StatusOK), nil
 		case "/repos/example/private/actions/workflows/20/runs", "/repos/example/zother/actions/workflows/21/runs":
-			if pointReads != 1 {
+			if create != nil && pointReads != 1 {
 				t.Fatal("census ran before exact point preflight")
 			}
 			censusStarted = true
@@ -148,7 +173,7 @@ func testManagedCompatibleCreate(t *testing.T, mode string, guard bool, create c
 			}
 			rows := []any{}
 			if q.Get("status") == "in_progress" {
-				if !sibling && mode != "late-selected-missing" || sibling && (mode == "late-subset" || mode == "late-name" || mode == "late-exact" || mode == "late-selected-missing" || mode == "late-partial") {
+				if !sibling && mode != "late-selected-missing" || sibling && (mode == "late-subset" || mode == "late-name" || mode == "late-exact" || mode == "late-selected-missing" || mode == "late-partial" || mode == "late-native-dispatch") {
 					rows = append(rows, run(sibling))
 				}
 			}
@@ -181,12 +206,21 @@ func testManagedCompatibleCreate(t *testing.T, mode string, guard bool, create c
 			return nil, errors.New("unexpected read")
 		}
 	})
-	c, err := NewManagedQueuedCreate(binding, raw, policy, resolve, transport)
+	c, err := constructor(binding, raw, policy, resolve, transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	if create == nil {
+		census, err := c.CensusCompatible(ctx)
+		if err != nil || census.Disposition != ManagedCompatibleSelected || census.CompatibleCount != 1 ||
+			census.RequestDigest != compiled.RequestDigest || census.PolicyDigest != c.policyDigest ||
+			posts != 0 || resolveCalls != 1 || listReads["private"] != 5 || listReads["zother"] != 5 {
+			t.Fatalf("native read-only complete census failed: %+v %v", census, err)
+		}
+		return
+	}
 	result, err := create(c, ctx)
 	if pointReads != 1 || resolveCalls != 1 {
 		t.Fatalf("did not exercise exact point preflight once and same credential: point=%d resolve=%d", pointReads, resolveCalls)
@@ -232,5 +266,134 @@ func TestManagedCompatibleCreateFreshCensus(t *testing.T) {
 				return result, err
 			})
 		})
+	}
+}
+
+func TestOwnerTrustedDarwinCreateRequiresFreshCompleteCensus(t *testing.T) {
+	for _, mode := range []string{"selected", "late-subset", "late-name", "late-exact", "late-selected-missing", "late-partial", "late-group-drift", "late-native-dispatch", "lost-reply"} {
+		t.Run(mode, func(t *testing.T) {
+			// Native cannot opt out by choosing the legacy method.
+			testManagedCompatibleCreateProfile(t, mode, true, managedQueuedCreateOwnerTrustedDarwin, (*ManagedQueuedCreate).Create)
+		})
+	}
+}
+
+func TestOwnerTrustedDarwinConstructorPolicyBoundary(t *testing.T) {
+	binding := InstallationBinding{AppID: 1, AccountID: 2, InstallationID: 3, Generation: 1, CredentialRef: "ref"}
+	resolve := func(context.Context, InstallationBinding) (InstallationCredential, error) {
+		t.Fatal("constructor or refused operation requested installation credential")
+		return InstallationCredential{}, ErrApprovedCreateRefused
+	}
+	transport := managedCreateTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("constructor or refused operation reached transport")
+		return nil, ErrApprovedCreateRefused
+	})
+	policy := func() ManagedRunnerGroupPolicy {
+		return ManagedRunnerGroupPolicy{Organization: "Example", GroupID: 50, GroupName: "approved", Repositories: []ManagedRunnerRepository{
+			{Repository: "Example/Private", RepositoryID: 10, Workflows: []ManagedRunnerWorkflow{{WorkflowID: 20, Path: ".github/workflows/ci.yml", Ref: "refs/heads/main"}}},
+			{Repository: "Example/Zother", RepositoryID: 11, Workflows: []ManagedRunnerWorkflow{{WorkflowID: 21, Path: ".github/workflows/check.yml", Ref: "refs/heads/main"}}},
+		}}
+	}
+	raw, _ := json.Marshal(ownerTrustedDarwinFixture())
+	legacyRaw, _ := json.Marshal(managedAttachFixture())
+	native, err := NewOwnerTrustedDarwinQueuedCreate(binding, raw, policy(), resolve, transport)
+	if err != nil || native == nil {
+		t.Fatalf("matched native policy refused: %v", err)
+	}
+	legacy, err := NewManagedQueuedCreate(binding, legacyRaw, policy(), resolve, transport)
+	if err != nil || legacy == nil || legacy.policyDigest == native.policyDigest {
+		t.Fatal("native group authorization aliased protected legacy digest")
+	}
+	if c, err := NewManagedQueuedCreate(binding, raw, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+		t.Fatal("legacy constructor accepted native input")
+	}
+	if c, err := NewOwnerTrustedDarwinQueuedCreate(binding, legacyRaw, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+		t.Fatal("native constructor accepted legacy input")
+	}
+	other := policy()
+	other.Repositories[1].Workflows[0].Ref = "refs/heads/feature"
+	if c, err := NewOwnerTrustedDarwinQueuedCreate(binding, raw, other, resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+		t.Fatal("native constructor accepted a group with another branch")
+	}
+	if c, err := NewManagedQueuedCreate(binding, legacyRaw, other, resolve, transport); c == nil || err != nil {
+		t.Fatal("legacy branch-compatible policy unexpectedly narrowed")
+	}
+	for _, event := range []string{"workflow_dispatch", "pull_request", "pull_request_target"} {
+		fixture := ownerTrustedDarwinFixture()
+		fixture["event"] = event
+		changed, _ := json.Marshal(fixture)
+		if c, err := NewOwnerTrustedDarwinQueuedCreate(binding, changed, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+			t.Fatal("native non-push request accepted")
+		}
+	}
+}
+
+func TestOwnerTrustedWindowsCreateRequiresFreshCompleteCensus(t *testing.T) {
+	for _, mode := range []string{"selected", "late-subset", "late-name", "late-exact", "late-selected-missing", "late-partial", "late-group-drift", "late-native-dispatch", "lost-reply"} {
+		t.Run(mode, func(t *testing.T) {
+			testManagedCompatibleCreateProfile(t, mode, true, managedQueuedCreateOwnerTrustedWindows, (*ManagedQueuedCreate).Create)
+		})
+	}
+}
+
+func TestOwnerTrustedNativeCensusReadOnly(t *testing.T) {
+	for _, profile := range []managedQueuedCreateProfile{managedQueuedCreateOwnerTrustedDarwin, managedQueuedCreateOwnerTrustedWindows} {
+		testManagedCompatibleCreateProfile(t, "selected", true, profile, nil)
+	}
+}
+
+func TestOwnerTrustedWindowsConstructorPolicyBoundary(t *testing.T) {
+	binding := InstallationBinding{AppID: 1, AccountID: 2, InstallationID: 3, Generation: 1, CredentialRef: "ref"}
+	resolve := func(context.Context, InstallationBinding) (InstallationCredential, error) {
+		t.Fatal("constructor or refused operation requested installation credential")
+		return InstallationCredential{}, ErrApprovedCreateRefused
+	}
+	transport := managedCreateTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("constructor or refused operation reached transport")
+		return nil, ErrApprovedCreateRefused
+	})
+	policy := func() ManagedRunnerGroupPolicy {
+		return ManagedRunnerGroupPolicy{Organization: "Example", GroupID: 50, GroupName: "approved", Repositories: []ManagedRunnerRepository{
+			{Repository: "Example/Private", RepositoryID: 10, Workflows: []ManagedRunnerWorkflow{{WorkflowID: 20, Path: ".github/workflows/ci.yml", Ref: "refs/heads/main"}}},
+			{Repository: "Example/Zother", RepositoryID: 11, Workflows: []ManagedRunnerWorkflow{{WorkflowID: 21, Path: ".github/workflows/check.yml", Ref: "refs/heads/main"}}},
+		}}
+	}
+	windowsRaw, _ := json.Marshal(ownerTrustedWindowsFixture())
+	darwinRaw, _ := json.Marshal(ownerTrustedDarwinFixture())
+	linuxRaw, _ := json.Marshal(managedAttachFixture())
+	windows, err := NewOwnerTrustedWindowsQueuedCreate(binding, windowsRaw, policy(), resolve, transport)
+	if err != nil || windows == nil {
+		t.Fatal("matched Windows policy refused")
+	}
+	darwin, err := NewOwnerTrustedDarwinQueuedCreate(binding, darwinRaw, policy(), resolve, transport)
+	if err != nil || darwin == nil || darwin.policyDigest == windows.policyDigest {
+		t.Fatal("Windows and Darwin native policy digests aliased")
+	}
+	linux, err := NewManagedQueuedCreate(binding, linuxRaw, policy(), resolve, transport)
+	if err != nil || linux == nil || linux.policyDigest == windows.policyDigest {
+		t.Fatal("Windows native and protected Linux policy digests aliased")
+	}
+	for _, item := range [][]byte{darwinRaw, linuxRaw} {
+		if c, err := NewOwnerTrustedWindowsQueuedCreate(binding, item, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+			t.Fatal("Windows native constructor accepted a foreign profile")
+		}
+	}
+	for _, constructor := range []func(InstallationBinding, []byte, ManagedRunnerGroupPolicy, InstallationCredentialResolver, http.RoundTripper) (*ManagedQueuedCreate, error){NewOwnerTrustedDarwinQueuedCreate, NewManagedQueuedCreate} {
+		if c, err := constructor(binding, windowsRaw, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+			t.Fatal("another profile accepted Windows native request")
+		}
+	}
+	other := policy()
+	other.Repositories[1].Workflows[0].Ref = "refs/heads/feature"
+	if c, err := NewOwnerTrustedWindowsQueuedCreate(binding, windowsRaw, other, resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+		t.Fatal("Windows native accepted a group with another branch")
+	}
+	for _, event := range []string{"workflow_dispatch", "pull_request", "pull_request_target"} {
+		fixture := ownerTrustedWindowsFixture()
+		fixture["event"] = event
+		changed, _ := json.Marshal(fixture)
+		if c, err := NewOwnerTrustedWindowsQueuedCreate(binding, changed, policy(), resolve, transport); c != nil || !errors.Is(err, ErrApprovedCreateRefused) {
+			t.Fatal("Windows native non-push request accepted")
+		}
 	}
 }
