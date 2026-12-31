@@ -190,6 +190,33 @@ jobs:
             go test -mod=readonly -count=1 -timeout=3m -json -run '^TestVerifyWindowsAMD64RunnerArchive$' ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | Tee-Object -FilePath $receipt
             if ($LASTEXITCODE -ne 0) { throw "Windows archive verifier failed" }
             go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt command-line-arguments TestVerifyWindowsAMD64RunnerArchive
+            $receipt = Join-Path $scratch "native-owner-release-archive.jsonl"
+            Push-Location runnerapi
+            try {
+              go test -mod=readonly -count=1 -timeout=5m -json -run '^(TestOwnerTrustedWindowsNativePackageDeclaration|TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority|TestNativeOwnerReleaseArchiveWithRealWindowsBinary)$' . | Tee-Object -FilePath $receipt
+              if ($LASTEXITCODE -ne 0) { throw "Native owner release tests failed" }
+            } finally {
+              Pop-Location
+            }
+            $requiredNative = @(
+              "TestOwnerTrustedWindowsNativePackageDeclaration",
+              "TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority",
+              "TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority/wrong_digest",
+              "TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority/wrong_size",
+              "TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority/unexpected_suffix",
+              "TestWindowsNativeOwnerReleaseBinaryParserAfterArchiveAuthority/exact_archive_invalid_binary",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/wrong_digest",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/wrong_size",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/wrong_source",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/wrong_toolchain",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/duplicate_native_member",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/missing_native_member",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/unparsed_suffix",
+              "TestNativeOwnerReleaseArchiveWithRealWindowsBinary/truncated_gzip"
+            )
+            go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt github.com/GoCodeAlone/workflow-plugin-github/runnerapi @requiredNative
+            git diff --exit-code -- go.mod go.sum runnerapi/go.mod
           } finally {
             if (Test-Path -LiteralPath $scratch -PathType Container) {
               $resolved = (Resolve-Path -LiteralPath $scratch).Path
@@ -297,4 +324,30 @@ jobs:
             TestVerifyDarwinARM64RunnerArchive/invalid_runner \
             TestVerifyDarwinARM64RunnerArchive/nonexecuting_runner \
             TestVerifyDarwinARM64RunnerArchive/unsupported_amd64
-          git diff --exit-code -- go.mod go.sum
+          (
+            cd runnerapi
+            export GOWORK=off GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOVCS='*:off' GOSUMDB=off GOFLAGS=
+            go test -mod=readonly -count=1 -timeout=5m -json \
+              -run '^(TestOwnerTrustedNativePackageDeclaration|TestNativeOwnerReleaseExpectationRejectsBeforeRead|TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority|TestNativeOwnerReleaseArchiveWithRealDarwinBinary|TestProviderReleaseArchiveFileLegacyInventory)$' .
+          ) | tee "$scratch/native-owner-release-archive.jsonl"
+          go run -mod=readonly ./.github/scripts/verify-go-test-receipt "$scratch/native-owner-release-archive.jsonl" github.com/GoCodeAlone/workflow-plugin-github/runnerapi \
+            TestOwnerTrustedNativePackageDeclaration \
+            TestNativeOwnerReleaseExpectationRejectsBeforeRead \
+            TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority \
+            TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority/wrong_digest \
+            TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority/wrong_size \
+            TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority/unexpected_suffix \
+            TestNativeOwnerReleaseBinaryParserAfterArchiveAuthority/exact_archive_invalid_binary \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/wrong_digest \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/wrong_size \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/wrong_source \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/wrong_toolchain \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/duplicate_native_member \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/missing_native_member \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/unparsed_suffix \
+            TestNativeOwnerReleaseArchiveWithRealDarwinBinary/truncated_gzip \
+            TestProviderReleaseArchiveFileLegacyInventory \
+            TestProviderReleaseArchiveFileLegacyInventory/linux \
+            TestProviderReleaseArchiveFileLegacyInventory/darwin
+          git diff --exit-code -- go.mod go.sum runnerapi/go.mod
