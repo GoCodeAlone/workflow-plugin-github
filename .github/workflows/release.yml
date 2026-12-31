@@ -286,7 +286,7 @@ jobs:
           test ! -L "$release_dir/workflow-plugin-github"
           cmp -s "$BIN" "$release_dir/workflow-plugin-github"
           wfctl plugin verify-capabilities --binary "$BIN" "$release_dir"
-      - name: Verify Darwin ARM64 runner-job archive (post-build)
+      - name: Verify Darwin ARM64 and Windows AMD64 runner-job archives (post-build)
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
@@ -298,6 +298,11 @@ jobs:
           test ! -L "$archive"
           test "$(realpath -e -- "$archive")" = "$(pwd -P)/$archive"
           GOWORK=off go run ./.github/scripts/verify-release-archive.go darwin-arm64 "$archive" "$source"
+          archive=dist/workflow-plugin-github-windows-amd64.tar.gz
+          test -f "$archive"
+          test ! -L "$archive"
+          test "$(realpath -e -- "$archive")" = "$(pwd -P)/$archive"
+          GOWORK=off go run ./.github/scripts/verify-release-archive.go windows-amd64 "$archive" "$source"
       - name: Capture exact draft asset custody
         env:
           GH_TOKEN: ${{ github.token }}

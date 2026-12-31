@@ -94,6 +94,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
@@ -107,6 +109,93 @@ jobs:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: url.https://${{ secrets.RELEASES_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: https://github.com/
+      - name: Prefetch locked Windows native module dependencies
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 7
+        shell: pwsh
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOPRIVATE: github.com/GoCodeAlone/*
+          GONOSUMCHECK: github.com/GoCodeAlone/*
+          GIT_CONFIG_GLOBAL: NUL
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.RELEASES_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $owned = Join-Path $env:RUNNER_TEMP ("owner-trusted-windows-mod-" + [guid]::NewGuid().ToString("N"))
+          $env:GOMODCACHE = Join-Path $owned "modcache"
+          New-Item -ItemType Directory -Path $env:GOMODCACHE -ErrorAction Stop | Out-Null
+          go mod download
+          git diff --exit-code -- go.mod go.sum
+          "GOMODCACHE=$env:GOMODCACHE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Qualify Windows AMD64 owner-trusted runner source and distribution
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 20
+        shell: pwsh
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOMAXPROCS: "2"
+          GOPROXY: "off"
+          GONOPROXY: none
+          GOSUMDB: "off"
+          GOAUTH: "off"
+          GOVCS: "*:off"
+          GIT_CONFIG_GLOBAL: NUL
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((go env GOOS) -ne "windows" -or (go env GOHOSTOS) -ne "windows" -or (go env GOARCH) -ne "amd64" -or (go env GOHOSTARCH) -ne "amd64") { throw "Native Windows AMD64 required" }
+          if ((go env GOMODCACHE) -ne $env:GOMODCACHE -or -not (Test-Path -LiteralPath $env:GOMODCACHE -PathType Container)) { throw "Locked module cache unavailable" }
+          $cacheParent = Split-Path -Parent $env:GOMODCACHE
+          if ((Split-Path -Parent $cacheParent) -ne $env:RUNNER_TEMP -or (Split-Path -Leaf $cacheParent) -notmatch "^owner-trusted-windows-mod-[0-9a-f]{32}$" -or (Split-Path -Leaf $env:GOMODCACHE) -ne "modcache") { throw "Unexpected module cache scope" }
+          $scratch = Join-Path $env:RUNNER_TEMP ("owner-trusted-windows-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+          try {
+            $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE = Join-Path $scratch "actions-runner-win-x64-2.338.2.zip"
+            curl.exe --fail --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 104210683 https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-win-x64-2.338.2.zip --output $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE
+            if ((Get-Item -LiteralPath $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE).Length -ne 104210683 -or (Get-FileHash -LiteralPath $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant() -ne "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc") { throw "Official Windows runner archive identity differs" }
+            $required = @(
+              "TestOwnerTrustedWindowsArchiveCensus",
+              "TestOwnerTrustedWindowsEnvironment",
+              "TestOwnerTrustedWindowsNaturalJobAccounting",
+              "TestOwnerTrustedWindowsOwnedProcessNative",
+              "TestOwnerTrustedWindowsPreparedPackageNative",
+              "TestOwnerTrustedWindowsOverlappedPipes",
+              "TestOwnerTrustedWindowsManagedRecord",
+              "TestOwnerTrustedWindowsOfficialArchiveNative"
+            )
+            $package = "github.com/GoCodeAlone/workflow-plugin-github/v2/cmd/github-actions-runner-job"
+            foreach ($mode in @("ordinary", "race")) {
+              $flags = @()
+              if ($mode -eq "race") { $flags = @("-race") }
+              $receipt = Join-Path $scratch "$mode.jsonl"
+              go test -mod=readonly -p=2 -count=1 -timeout=5m -json @flags -run '^TestOwnerTrustedWindows' ./cmd/github-actions-runner-job | Tee-Object -FilePath $receipt
+              if ($LASTEXITCODE -ne 0) { throw "Native Windows tests failed" }
+              go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt $package @required
+            }
+            go vet -mod=readonly ./cmd/github-actions-runner-job
+            $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY = Join-Path $scratch "github-actions-runner-job.exe"
+            $env:GITHUB_WINDOWS_RUNNER_JOB_SOURCE = (git rev-parse HEAD)
+            $env:CGO_ENABLED = "0"
+            go build -mod=readonly -trimpath -buildvcs=true -o $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY ./cmd/github-actions-runner-job
+            $receipt = Join-Path $scratch "archive-verifier.jsonl"
+            go test -mod=readonly -count=1 -timeout=3m -json -run '^TestVerifyWindowsAMD64RunnerArchive$' ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | Tee-Object -FilePath $receipt
+            if ($LASTEXITCODE -ne 0) { throw "Windows archive verifier failed" }
+            go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt command-line-arguments TestVerifyWindowsAMD64RunnerArchive
+          } finally {
+            if (Test-Path -LiteralPath $scratch -PathType Container) {
+              $resolved = (Resolve-Path -LiteralPath $scratch).Path
+              if ($resolved -ne $scratch -or (Split-Path -Parent $resolved) -ne $env:RUNNER_TEMP -or (Split-Path -Leaf $resolved) -notmatch "^owner-trusted-windows-[0-9a-f]{32}$" -or ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Owned scratch identity differs" }
+              Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+            }
+          }
   owner-trusted-darwin-runner-job:
     # Public hosted qualification only. No personal runner, JIT or group
     # admission. Do not expose existing private module credentials to forks.
