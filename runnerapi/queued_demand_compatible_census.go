@@ -81,36 +81,56 @@ func (c *ManagedQueuedCreate) CensusCompatible(ctx context.Context) (ManagedComp
 		return zero, ErrQueuedDemandUncertain
 	}
 
-	type scopedWorkflow struct {
-		base  string
-		scope QueuedDemandScope
-	}
-	var scopes []scopedWorkflow
-	seenWorkflows := map[[2]int64]bool{}
-	for _, repo := range c.policy.Repositories {
-		owner, name, _, err := parseRepository(repo.Repository)
-		if err != nil {
-			return zero, ErrQueuedDemandUncertain
-		}
-		base := fmt.Sprintf("%s/repos/%s/%s/actions", defaultGitHubAPIBaseURL, url.PathEscape(owner), url.PathEscape(name))
-		for _, workflow := range repo.Workflows {
-			k := [2]int64{repo.RepositoryID, workflow.WorkflowID}
-			if seenWorkflows[k] {
-				return zero, ErrQueuedDemandUncertain
-			}
-			seenWorkflows[k] = true
-			scopes = append(scopes, scopedWorkflow{base: base, scope: QueuedDemandScope{
-				Repository: repo.Repository, RepositoryID: repo.RepositoryID, Workflow: workflow, Labels: slices.Clone(compiled.Target.Labels),
-			}})
-		}
-	}
-	if len(scopes) == 0 || len(scopes) > 100 {
-		return zero, ErrQueuedDemandIncomplete
+	scopes, err := c.compatibleCensusScopes(compiled)
+	if err != nil {
+		return zero, err
 	}
 	work, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	credential, ok := c.resolveManagedGroupCredential(work)
 	if !ok {
+		return zero, ErrQueuedDemandUnavailable
+	}
+	return c.censusCompatibleWithCredential(work, compiled, scopes, credential)
+}
+
+type scopedCompatibleWorkflow struct {
+	base  string
+	scope QueuedDemandScope
+}
+
+func (c *ManagedQueuedCreate) compatibleCensusScopes(compiled ManagedQueuedWorkflow) ([]scopedCompatibleWorkflow, error) {
+	var scopes []scopedCompatibleWorkflow
+	seenWorkflows := map[[2]int64]bool{}
+	for _, repo := range c.policy.Repositories {
+		owner, name, _, err := parseRepository(repo.Repository)
+		if err != nil {
+			return nil, ErrQueuedDemandUncertain
+		}
+		base := fmt.Sprintf("%s/repos/%s/%s/actions", defaultGitHubAPIBaseURL, url.PathEscape(owner), url.PathEscape(name))
+		for _, workflow := range repo.Workflows {
+			k := [2]int64{repo.RepositoryID, workflow.WorkflowID}
+			if seenWorkflows[k] {
+				return nil, ErrQueuedDemandUncertain
+			}
+			seenWorkflows[k] = true
+			scopes = append(scopes, scopedCompatibleWorkflow{base: base, scope: QueuedDemandScope{
+				Repository: repo.Repository, RepositoryID: repo.RepositoryID, Workflow: workflow, Labels: slices.Clone(compiled.Target.Labels),
+			}})
+		}
+	}
+	if len(scopes) == 0 || len(scopes) > 100 {
+		return nil, ErrQueuedDemandIncomplete
+	}
+	return scopes, nil
+}
+
+// The credential was resolved and validated against the exact frozen group
+// by the caller. This helper must not refresh it: the pre-JIT caller also
+// uses that same verified credential for its single external mutation.
+func (c *ManagedQueuedCreate) censusCompatibleWithCredential(work context.Context, compiled ManagedQueuedWorkflow, scopes []scopedCompatibleWorkflow, credential InstallationCredential) (ManagedCompatibleCensus, error) {
+	var zero ManagedCompatibleCensus
+	if work.Err() != nil || !time.Now().Before(credential.expires) {
 		return zero, ErrQueuedDemandUnavailable
 	}
 	work, expire := context.WithDeadline(work, credential.expires)
