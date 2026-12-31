@@ -3688,7 +3688,7 @@ const file_github_proto_rawDesc = "" +
 	"\x04data\x18\x01 \x01(\v2\x17.google.protobuf.StructR\x04data\"T\n" +
 	"\rGraphQLOutput\x12+\n" +
 	"\x04data\x18\x01 \x01(\v2\x17.google.protobuf.StructR\x04data\x12\x16\n" +
-	"\x06status\x18\x02 \x01(\x05R\x06statusB<Z:github.com/GoCodeAlone/workflow-plugin-github/gen;githubv1b\x06proto3"
+	"\x06status\x18\x02 \x01(\x05R\x06statusB?Z=github.com/GoCodeAlone/workflow-plugin-github/v2/gen;githubv1b\x06proto3"
 
 var (
 	file_github_proto_rawDescOnce sync.Once

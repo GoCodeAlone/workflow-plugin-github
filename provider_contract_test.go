@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	compute "github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	githubprovider "github.com/GoCodeAlone/workflow-plugin-github/internal"
-	providercontract "github.com/GoCodeAlone/workflow-plugin-github/providercontract"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
+	githubprovider "github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
+	providercontract "github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

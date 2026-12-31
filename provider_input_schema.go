@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sync"
 
-	providercontract "github.com/GoCodeAlone/workflow-plugin-github/providercontract"
+	providercontract "github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

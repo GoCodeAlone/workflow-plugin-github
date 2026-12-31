@@ -3,7 +3,7 @@ package workflow.plugin.github.v1;
 
 import "google/protobuf/struct.proto";
 
-option go_package = "github.com/GoCodeAlone/workflow-plugin-github/gen;githubv1";
+option go_package = "github.com/GoCodeAlone/workflow-plugin-github/v2/gen;githubv1";
 
 // WebhookModuleConfig is the typed config for the git.webhook module type.
 // Registers an HTTP handler that validates GitHub webhook signatures and

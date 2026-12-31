@@ -24,8 +24,8 @@ import (
 	"testing/iotest"
 	"time"
 
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 )
 
 func TestProviderBinaryHasFallbackCertificateRoots(t *testing.T) {

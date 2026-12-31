@@ -6,13 +6,22 @@ GitHub integration plugin for the [workflow engine](https://github.com/GoCodeAlo
 
 ## Release compatibility
 
-The proposed root provider patch `v1.1.3` adopts Compute Core v0.10.0 without
-advertising or activating optional lease-attempt binding. Provider and managed
-attachment contracts, runner behavior, and engine compatibility remain
-unchanged. The independent, standard-library-only `runnerapi` module is not
-changed or released by this update; the root provider retains its existing
-published `runnerapi` v0.10.0 dependency. Host-owned assignment authority,
-negotiation, and staged runtime adoption remain separately qualified actions.
+The root plugin's v2 release has one breaking configuration change:
+`step.gh_deployment_create` now requires an explicit nonempty `environment`
+that resolves to a string. It no longer defaults to production. Existing
+workflows must specify their intended deployment environment before upgrading;
+missing, blank, non-string, or unresolved template values are rejected before
+creating a deployment.
+
+Go consumers of the root module must update imports to
+`github.com/GoCodeAlone/workflow-plugin-github/v2` (including `/v2/providercontract`
+and `/v2/gen` where used). The protobuf wire package remains
+`workflow.plugin.github.v1`; plugin IDs, binary and archive names, and repository
+URLs remain unchanged. The separately versioned, standard-library-only
+`runnerapi` module retains its existing import path; this root release retains
+its published `runnerapi` v0.15.0 dependency and does not release that module.
+Host-owned assignment authority, negotiation, and staged runtime adoption
+remain separately qualified actions.
 
 ## Capabilities
 

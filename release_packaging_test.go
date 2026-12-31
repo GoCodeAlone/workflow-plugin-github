@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal/retainedprovider"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal/retainedprovider"
 	engineplugin "github.com/GoCodeAlone/workflow/plugin"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
@@ -706,7 +706,7 @@ func TestGitHubRunnerProviderReleaseBuildInjectsVersion(t *testing.T) {
 		t.Fatalf("read .goreleaser.yaml: %v", err)
 	}
 	build := listItemWithID(topLevelSection(string(data), "builds:"), "github-runner-provider")
-	if !strings.Contains(build, "-X github.com/GoCodeAlone/workflow-plugin-github/internal.Version={{.Version}}") {
+	if !strings.Contains(build, "-X github.com/GoCodeAlone/workflow-plugin-github/v2/internal.Version={{.Version}}") {
 		t.Fatalf("github-runner-provider release build must inject internal.Version:\n%s", build)
 	}
 }

@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 )
 
 func TestT916RunGitHubJobReapsDetachedProcessesBeforeArtifactCollection(t *testing.T) {

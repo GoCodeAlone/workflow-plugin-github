@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 )
 
 func approvedContractEnvelope(t *testing.T, contractID string, approved, attach bool) dynamicProviderEnvelope {

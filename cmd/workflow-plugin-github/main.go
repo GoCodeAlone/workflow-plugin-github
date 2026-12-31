@@ -5,7 +5,7 @@
 package main
 
 import (
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 	sdk "github.com/GoCodeAlone/workflow/plugin/external/sdk"
 )
 

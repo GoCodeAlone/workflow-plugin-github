@@ -34,7 +34,7 @@ jobs:
           trap 'rm -f "$receipt"' EXIT
           go test ./... -json -race -count=1 | tee "$receipt"
           go run ./.github/scripts/verify-go-test-receipt "$receipt" \
-            github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job \
+            github.com/GoCodeAlone/workflow-plugin-github/v2/cmd/github-actions-runner-job \
             TestT916RunGitHubJobReapsDetachedProcessesBeforeArtifactCollection \
             TestT916DetachedRunnerSessionIsReapedBeforeArtifactCollection \
             TestManagedListenerActualEntry \
@@ -183,7 +183,7 @@ jobs:
             required+=("$name")
           done < .github/scripts/owner-trusted-darwin-test-names.txt
           test "${#required[@]}" -eq 52
-          pkg=github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job
+          pkg=github.com/GoCodeAlone/workflow-plugin-github/v2/cmd/github-actions-runner-job
           for mode in ordinary race; do
             flags=()
             if [ "$mode" = race ]; then flags=(-race); fi

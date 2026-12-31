@@ -1,9 +1,9 @@
 .PHONY: build test install clean proto-gen
 
 # Regenerate Go bindings from proto/github/v1/github.proto.
-# Requires: protoc + protoc-gen-go
-#   brew install protobuf
-#   go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+# Requires the versions recorded in gen/github.pb.go:
+# protoc v7.35.1 (generated header) and protoc-gen-go v1.36.11.
+#   go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
 proto-gen:
 	protoc \
 		--proto_path=proto/github/v1 \

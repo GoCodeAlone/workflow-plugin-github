@@ -30,7 +30,7 @@ builds:
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
     ldflags:
-      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/internal.Version={{.Version}}
+      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/v2/internal.Version={{.Version}}
   - id: workflow-plugin-github
     main: ./cmd/workflow-plugin-github
     binary: workflow-plugin-github
@@ -45,7 +45,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/internal.Version={{.Version}}
+      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/v2/internal.Version={{.Version}}
   - id: github-runner-provider
     main: ./cmd/github-runner-provider
     binary: github-runner-provider
@@ -60,7 +60,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/internal.Version={{.Version}}
+      - -s -w -X github.com/GoCodeAlone/workflow-plugin-github/v2/internal.Version={{.Version}}
   - id: github-actions-runner-job
     main: ./cmd/github-actions-runner-job
     binary: github-actions-runner-job

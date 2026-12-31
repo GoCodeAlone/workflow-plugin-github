@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
 )
 
 const runnerPolicySchemaVersion = "github-runner-policy.v1"

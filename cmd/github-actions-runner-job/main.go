@@ -29,10 +29,10 @@ import (
 	"time"
 
 	compute "github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
-	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
 	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 )
 
 const (

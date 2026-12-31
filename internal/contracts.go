@@ -1,7 +1,7 @@
 package internal
 
 import (
-	githubv1 "github.com/GoCodeAlone/workflow-plugin-github/gen"
+	githubv1 "github.com/GoCodeAlone/workflow-plugin-github/v2/gen"
 	pb "github.com/GoCodeAlone/workflow/plugin/external/proto"
 	sdk "github.com/GoCodeAlone/workflow/plugin/external/sdk"
 	"google.golang.org/protobuf/reflect/protodesc"
