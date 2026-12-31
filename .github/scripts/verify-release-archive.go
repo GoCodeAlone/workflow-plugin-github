@@ -138,7 +138,7 @@ func validDarwinRunnerReleaseBinary(data []byte, source string) bool {
 		return false
 	}
 	info, err := buildinfo.Read(bytes.NewReader(data))
-	if err != nil || info.Path != "github.com/GoCodeAlone/workflow-plugin-github/cmd/github-actions-runner-job" ||
+	if err != nil || info.Path != "github.com/GoCodeAlone/workflow-plugin-github/v2/cmd/github-actions-runner-job" ||
 		info.GoVersion != runtime.Version() {
 		return false
 	}

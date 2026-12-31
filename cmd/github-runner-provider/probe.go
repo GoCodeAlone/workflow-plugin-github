@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal/retainedprovider"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal/retainedprovider"
 )
 
 const (

@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
 	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 )
 
 func TestManagedAttachActualEntry(t *testing.T) {

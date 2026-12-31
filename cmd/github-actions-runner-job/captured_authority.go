@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 	"net/http"
 	"net/url"
 	"os"

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal/retainedprovider"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal/retainedprovider"
 )
 
 func TestRetainedRefreshLoadsStrictConfigAndEmitsTypedStatus(t *testing.T) {

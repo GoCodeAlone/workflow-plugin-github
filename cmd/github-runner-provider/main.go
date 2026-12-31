@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 	_ "golang.org/x/crypto/x509roots/fallback"
 )
 

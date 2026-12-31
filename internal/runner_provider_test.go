@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	githubv1 "github.com/GoCodeAlone/workflow-plugin-github/gen"
+	githubv1 "github.com/GoCodeAlone/workflow-plugin-github/v2/gen"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 

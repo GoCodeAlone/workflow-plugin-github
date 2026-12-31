@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 
-	githubplugin "github.com/GoCodeAlone/workflow-plugin-github"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	githubplugin "github.com/GoCodeAlone/workflow-plugin-github/v2"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 )
 
 const managedCaptureFlag = "--managed-capture-worker-v1"

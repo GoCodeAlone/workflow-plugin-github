@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 	"io"
 	"net/http"
 	"strings"

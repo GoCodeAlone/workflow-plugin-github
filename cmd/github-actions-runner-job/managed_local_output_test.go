@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 )
 
 func TestManagedLocalOutputActualEntry(t *testing.T) {

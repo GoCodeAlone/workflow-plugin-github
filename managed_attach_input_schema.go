@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
 	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

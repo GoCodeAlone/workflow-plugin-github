@@ -4,7 +4,7 @@ package main
 
 import (
 	"context"
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
 	"net/http"
 	"net/http/httptest"
 	"strings"

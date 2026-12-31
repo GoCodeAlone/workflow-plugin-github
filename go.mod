@@ -1,4 +1,4 @@
-module github.com/GoCodeAlone/workflow-plugin-github
+module github.com/GoCodeAlone/workflow-plugin-github/v2
 
 go 1.27.2
 

@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/GoCodeAlone/workflow-plugin-github/internal"
-	"github.com/GoCodeAlone/workflow-plugin-github/providercontract"
 	"github.com/GoCodeAlone/workflow-plugin-github/runnerapi"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/internal"
+	"github.com/GoCodeAlone/workflow-plugin-github/v2/providercontract"
 )
 
 const agentConfirmedContract = "compute.provider-agent-confirmed.v1"
