@@ -163,18 +163,8 @@ func (c *ManagedQueuedCreate) verify(ctx context.Context) (ManagedQueuedVerifica
 	if err != nil {
 		return refuse()
 	}
-	credential, err := c.resolve(ctx, c.binding)
-	if err != nil || credential.binding != c.binding || !strings.EqualFold(credential.organization, c.policy.Organization) || strings.TrimSpace(credential.token) == "" || !time.Now().Before(credential.expires) || credential.scope == nil || !credential.scope.actionsRead || ctx.Err() != nil {
-		return refuse()
-	}
-	wantIDs := make([]int64, 0, len(c.policy.Repositories))
-	for _, r := range c.policy.Repositories {
-		wantIDs = append(wantIDs, r.RepositoryID)
-	}
-	slices.Sort(wantIDs)
-	gotIDs := slices.Clone(credential.scope.repositoryIDs)
-	slices.Sort(gotIDs)
-	if !slices.Equal(wantIDs, gotIDs) {
+	credential, ok := c.resolveManagedGroupCredential(ctx)
+	if !ok {
 		return refuse()
 	}
 	work, cancel := context.WithDeadline(ctx, credential.expires)
