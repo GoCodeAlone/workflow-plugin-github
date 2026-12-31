@@ -260,7 +260,7 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 		// The leader has not been reaped, and its exact group is owner-checked.
 		// Cooperating owner scope only; never signal a recycled group after Wait.
 		err := unix.Kill(-pid, unix.SIGKILL)
-		if err != nil && !errors.Is(err, unix.ESRCH) {
+		if err != nil && !errors.Is(err, unix.ESRCH) && !ownerTrustedDarwinSignalTerminal(ctx, pid, p.witness, err, obs) {
 			result.custodyStage = "group_signal"
 			_ = p.cmd.Process.Kill()
 			return result, errOwnerTrustedDarwinProcess
@@ -306,6 +306,37 @@ func (p *ownerTrustedDarwinPendingChild) settle(ctx context.Context, obs ownerTr
 		return result, errOwnerTrustedDarwinProcess
 	}
 	return result, nil
+}
+
+// Darwin's process-group signal can return EPERM when the last running
+// member becomes a zombie between the pre-signal observation and the syscall.
+// The error never proves termination. Only a fresh exact unreaped witness
+// and a positive sole-leader group census allow the existing terminal/reap
+// checks to continue; every other failure retains custody.
+func ownerTrustedDarwinSignalTerminal(ctx context.Context, pid int, witness *unix.KinfoProc, signalErr error, obs ownerTrustedDarwinObservations) bool {
+	if !errors.Is(signalErr, unix.EPERM) || witness == nil || ctx == nil || ctx.Err() != nil || obs.leader == nil || obs.group == nil {
+		return false
+	}
+	// The syscall and two scoped kernel queries are not an atomic snapshot.
+	// Re-observe a transitioning exact child/census, never resend a signal
+	// and never extend the caller's existing cleanup deadline. A known
+	// identity mismatch (or a bounded missing witness) is still refusal.
+	observation, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	for observation.Err() == nil {
+		current, ok := ownerTrustedDarwinObserveLeader(observation, pid, witness, obs.leader)
+		if !ok {
+			return false
+		}
+		if current.Proc.P_stat == ownerTrustedDarwinZombie && obs.group(pid, true) {
+			return observation.Err() == nil
+		}
+		select {
+		case <-observation.Done():
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return false
 }
 
 func ownerTrustedDarwinLeader(pid int) (*unix.KinfoProc, bool) {

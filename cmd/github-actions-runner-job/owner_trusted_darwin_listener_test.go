@@ -430,3 +430,102 @@ func TestOwnerTrustedDarwinLeaderObservation(t *testing.T) {
 		}
 	})
 }
+
+func TestOwnerTrustedDarwinSignalTerminal(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestOwnerTrustedDarwinChildFixture$")
+	cmd.Env = []string{"OWNER_TRUSTED_DARWIN_TEST_ROLE=exit"}
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	obs := ownerTrustedDarwinSystemObservations()
+	unknown := obs
+	unknown.leader = func(int) (*unix.KinfoProc, bool) { return nil, false }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	retained, err := runOwnerTrustedDarwinChildObserved(ctx, cmd, time.Time{}, unknown)
+	if err == nil || retained.pending == nil || retained.pending.cmd != cmd || cmd.ProcessState != nil {
+		t.Fatal("controlled child custody was not retained")
+	}
+	pid := cmd.Process.Pid
+	witness, ok := ownerTrustedDarwinObserveLeader(ctx, pid, nil, obs.leader)
+	if !ok || !ownerTrustedDarwinWaitExit(ctx, pid, witness, obs.leader) || !obs.group(pid, true) {
+		t.Fatal("controlled exact zombie-only group not observed")
+	}
+	if !ownerTrustedDarwinSignalTerminal(ctx, pid, witness, unix.EPERM, obs) {
+		t.Fatal("positive same-child terminal observation did not resolve signal refusal")
+	}
+	// Deterministically expose a stale live snapshot followed by one
+	// inconclusive sole-group census. Both ultimately resolve to actual
+	// positive observations of the same owned, still-unreaped child.
+	transition := obs
+	leaderCalls, groupCalls := 0, 0
+	transition.leader = func(id int) (*unix.KinfoProc, bool) {
+		leaderCalls++
+		actual, ok := obs.leader(id)
+		if !ok || leaderCalls != 1 {
+			return actual, ok
+		}
+		copy := *actual
+		copy.Proc.P_stat = 1
+		return &copy, true
+	}
+	transition.group = func(id int, sole bool) bool {
+		groupCalls++
+		if id != pid || !sole {
+			t.Fatal("transition used unscoped group observation")
+		}
+		return groupCalls > 1 && obs.group(id, sole)
+	}
+	if !ownerTrustedDarwinSignalTerminal(ctx, pid, witness, unix.EPERM, transition) ||
+		leaderCalls < 3 || groupCalls < 2 {
+		t.Fatal("transition did not require fresh positive terminal and sole-group observations")
+	}
+	foreign := *witness
+	foreign.Proc.P_starttime.Sec++
+	unconfirmedGroup := obs
+	unconfirmedGroup.group = func(int, bool) bool { return false }
+	liveSnapshot := obs
+	liveSnapshot.leader = func(id int) (*unix.KinfoProc, bool) {
+		actual, ok := obs.leader(id)
+		if !ok {
+			return actual, false
+		}
+		copy := *actual
+		copy.Proc.P_stat = 1
+		return &copy, true
+	}
+	for _, test := range []struct {
+		name      string
+		witness   *unix.KinfoProc
+		signalErr error
+		obs       ownerTrustedDarwinObservations
+	}{
+		{"foreign identity", &foreign, unix.EPERM, obs},
+		{"missing witness", nil, unix.EPERM, obs},
+		{"non-terminal snapshot", witness, unix.EPERM, liveSnapshot},
+		{"unconfirmed group", witness, unix.EPERM, unconfirmedGroup},
+		{"unexpected signal error", witness, unix.EINVAL, obs},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if ownerTrustedDarwinSignalTerminal(ctx, pid, test.witness, test.signalErr, test.obs) {
+				t.Fatal("signal error or inadequate witness authorized release")
+			}
+		})
+	}
+	if cmd.ProcessState != nil {
+		t.Fatal("diagnostic terminal predicate reaped the child")
+	}
+	cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	clean, _ := retained.pending.settle(cleanup, obs)
+	if !clean.started || !clean.exited || !clean.groupEmpty || clean.pending != nil || cmd.ProcessState == nil {
+		t.Fatalf("actual owned child not settled: stage=%s", clean.custodyStage)
+	}
+}
