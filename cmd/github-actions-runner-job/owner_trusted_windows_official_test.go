@@ -24,7 +24,7 @@ func TestOwnerTrustedWindowsOfficialArchiveNative(t *testing.T) {
 	p, err := prepareOwnerTrustedWindowsPackage(work, archive, attempt)
 	stop()
 	if err != nil || p == nil {
-		t.Fatal("official native package preparation refused")
+		t.Fatalf("official native package preparation refused: %v", err)
 	}
 	defer func() {
 		if err := p.close(); err != nil {

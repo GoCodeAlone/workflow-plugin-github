@@ -10,6 +10,7 @@ import (
 	"debug/pe"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -206,42 +207,56 @@ func ownerTrustedWindowsOpenRelative(parent *os.File, part, name string, directo
 // Exact user-owned protected DACL at attempt root, and owner-only or SYSTEM
 // access on all derived entries. Reject null/default ACL, any other ACE type
 // or principal; root allows inherited child object/container rights.
-func ownerTrustedWindowsPrivateACL(f *os.File, owner *windows.SID, root bool) bool {
+func ownerTrustedWindowsPrivateACLDiagnostic(f *os.File, owner *windows.SID, root bool) string {
 	sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil || sd == nil || !sd.IsValid() {
-		return false
+		return "descriptor"
 	}
 	actual, defaulted, err := sd.Owner()
-	if err != nil || defaulted || actual == nil || !actual.Equals(owner) {
-		return false
+	if err != nil || actual == nil {
+		return "owner_absent_or_read_error"
+	}
+	if defaulted || !actual.Equals(owner) {
+		return fmt.Sprintf("owner_identity defaulted=%t user_equal=%t builtin_admin_equal=%t", defaulted, actual.Equals(owner), actual.IsWellKnown(windows.WinBuiltinAdministratorsSid))
 	}
 	control, _, err := sd.Control()
 	if err != nil || (root && control&windows.SE_DACL_PROTECTED == 0) {
-		return false
+		return "control_or_unprotected_root"
 	}
 	acl, defaulted, err := sd.DACL()
 	if err != nil || defaulted || acl == nil || acl.AceCount == 0 || acl.AceCount > 16 {
-		return false
+		return "dacl_absent_defaulted_or_count"
 	}
 	ownerAccess := false
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if windows.GetAce(acl, i, &ace) != nil || ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceSize < 16 {
-			return false
+			return "ace_type_size_or_read"
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if !sid.IsValid() || uint32(ace.Header.AceSize) < 8+windows.GetLengthSid(sid) {
-			return false
+			return "invalid_sid_or_size"
 		}
 		isOwner := sid.Equals(owner)
 		if !isOwner && !sid.IsWellKnown(windows.WinLocalSystemSid) {
-			return false
+			return "foreign_principal"
 		}
 		if isOwner && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 && (!root || ace.Header.AceFlags&(windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) == windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) {
 			ownerAccess = true
 		}
 	}
-	return ownerAccess
+	if !ownerAccess {
+		return "owner_access_missing"
+	}
+	return ""
+}
+
+func ownerTrustedWindowsPrivateACL(f *os.File, owner *windows.SID, root bool) bool {
+	reason := ownerTrustedWindowsPrivateACLDiagnostic(f, owner, root)
+	if reason != "" {
+		fmt.Fprintln(os.Stderr, "native_package_acl_diagnostic="+reason)
+	}
+	return reason == ""
 }
 
 func prepareOwnerTrustedWindowsPackage(ctx context.Context, archive, attempt string) (*ownerTrustedWindowsPreparedPackage, error) {
@@ -249,17 +264,19 @@ func prepareOwnerTrustedWindowsPackage(ctx context.Context, archive, attempt str
 }
 
 func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive, attempt string, size int64, digest, listenerDigest string) (result *ownerTrustedWindowsPreparedPackage, err error) {
-	fail := func() (*ownerTrustedWindowsPreparedPackage, error) { return nil, errOwnerTrustedWindowsPackage }
+	fail := func(stage int) (*ownerTrustedWindowsPreparedPackage, error) {
+		return nil, fmt.Errorf("%w: signed_source_line=%d", errOwnerTrustedWindowsPackage, stage)
+	}
 	if ctx == nil || ctx.Err() != nil || size <= 0 || size > ownerTrustedWindowsZIPMaxBytes || !filepath.IsAbs(archive) || filepath.Clean(archive) != archive {
-		return fail()
+		return fail(254)
 	}
 	deadline, bounded := ctx.Deadline()
 	if !bounded || time.Until(deadline) > 2*time.Minute {
-		return fail()
+		return fail(258)
 	}
 	user, e := windows.GetCurrentProcessToken().GetTokenUser()
 	if e != nil || user == nil || user.User.Sid == nil {
-		return fail()
+		return fail(262)
 	}
 	owner := user.User.Sid
 	p := &ownerTrustedWindowsPreparedPackage{}
@@ -270,73 +287,73 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 	}()
 	p.held, e = ownerTrustedWindowsOpenChain(attempt)
 	if e != nil || len(p.held) == 0 {
-		return fail()
+		return fail(273)
 	}
 	attemptFile := p.held[len(p.held)-1]
 	if !ownerTrustedWindowsPrivateACL(attemptFile, owner, true) {
-		return fail()
+		return fail(277)
 	}
 	archiveParents, e := ownerTrustedWindowsOpenChain(filepath.Dir(archive))
 	if e != nil {
-		return fail()
+		return fail(281)
 	}
 	p.held = append(p.held, archiveParents...)
 	if !validOwnerTrustedWindowsZIPName(filepath.Base(archive)) {
-		return fail()
+		return fail(285)
 	}
 	f, e := ownerTrustedWindowsOpenRelative(archiveParents[len(archiveParents)-1], filepath.Base(archive), archive, false)
 	if e != nil {
-		return fail()
+		return fail(289)
 	}
 	defer f.Close()
 	before, ok := ownerTrustedWindowsFileInfo(f, false)
 	if !ok || (uint64(before.FileSizeHigh)<<32|uint64(before.FileSizeLow)) != uint64(size) {
-		return fail()
+		return fail(294)
 	}
 	raw, e := io.ReadAll(io.LimitReader(ownerTrustedWindowsZIPReader{ctx, f}, size+1))
 	if e != nil || int64(len(raw)) != size {
-		return fail()
+		return fail(298)
 	}
 	id, e := inspectOwnerTrustedWindowsZIP(ctx, raw, size, digest)
 	if e != nil || id.listenerDigest != listenerDigest {
-		return fail()
+		return fail(302)
 	}
 	// Only after complete immutable byte/digest/CRC census materialize
 	// anything. A partial private attempt is left for owner disposition.
 	p.root, e = os.OpenRoot(attempt)
 	if e != nil {
-		return fail()
+		return fail(308)
 	}
 	heldInfo, e := attemptFile.Stat()
 	if e != nil {
-		return fail()
+		return fail(312)
 	}
 	rootInfo, e := p.root.Stat(".")
 	if e != nil || !os.SameFile(heldInfo, rootInfo) {
-		return fail()
+		return fail(316)
 	}
 	r, e := p.root.Open(".")
 	if e != nil {
-		return fail()
+		return fail(320)
 	}
 	entries, readErr := r.ReadDir(1)
 	closeErr := r.Close()
 	if readErr != io.EOF || closeErr != nil || len(entries) != 0 {
-		return fail()
+		return fail(325)
 	}
 	for _, name := range []string{"runner", "home", "temp"} {
 		if ctx.Err() != nil || p.root.Mkdir(name, 0700) != nil {
-			return fail()
+			return fail(329)
 		}
 		child, e := p.root.Open(name)
 		if e != nil {
-			return fail()
+			return fail(333)
 		}
 		_, ok := ownerTrustedWindowsFileInfo(child, true)
 		private := ownerTrustedWindowsPrivateACL(child, owner, false)
 		closeChildErr := child.Close()
 		if !ok || !private || closeChildErr != nil {
-			return fail()
+			return fail(339)
 		}
 	}
 	p.runnerDir = filepath.Join(attempt, "runner")
@@ -344,13 +361,13 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 	p.temp = filepath.Join(attempt, "temp")
 	z, e := zip.NewReader(bytes.NewReader(raw), size)
 	if e != nil {
-		return fail()
+		return fail(347)
 	}
 	// Reuse previously validated names and immutable bytes. Exclusive
 	// file creation, no links or replacement; os.Root enforces containment.
 	for _, member := range z.File {
 		if ctx.Err() != nil {
-			return fail()
+			return fail(353)
 		}
 		name := "runner/" + strings.TrimSuffix(member.Name, "/")
 		dir := strings.HasSuffix(member.Name, "/")
@@ -359,20 +376,20 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 			parent = name
 		}
 		if p.root.MkdirAll(parent, 0700) != nil {
-			return fail()
+			return fail(362)
 		}
 		// Every ancestor was freshly created in the private root. Check
 		// actual directory/file metadata and ACL before materializing.
 		for current := parent; current != "."; current = path.Dir(current) {
 			d, e := p.root.Open(current)
 			if e != nil {
-				return fail()
+				return fail(369)
 			}
 			_, ok := ownerTrustedWindowsFileInfo(d, true)
 			private := ownerTrustedWindowsPrivateACL(d, owner, false)
 			closeDirErr := d.Close()
 			if !ok || !private || closeDirErr != nil {
-				return fail()
+				return fail(375)
 			}
 		}
 		if dir {
@@ -380,12 +397,12 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 		}
 		in, e := member.Open()
 		if e != nil {
-			return fail()
+			return fail(383)
 		}
 		out, e := p.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
 			_ = in.Close()
-			return fail()
+			return fail(388)
 		}
 		n, copyErr := io.Copy(out, io.LimitReader(ownerTrustedWindowsZIPReader{ctx, in}, int64(member.UncompressedSize64)+1))
 		inErr := in.Close()
@@ -393,7 +410,7 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 		private := ownerTrustedWindowsPrivateACL(out, owner, false)
 		outErr := out.Close()
 		if copyErr != nil || inErr != nil || outErr != nil || uint64(n) != member.UncompressedSize64 || !ok || !private {
-			return fail()
+			return fail(396)
 		}
 	}
 	// Hold exact fixed direct listener, independently hash extracted bytes
@@ -401,39 +418,39 @@ func prepareOwnerTrustedWindowsPackageWithIdentity(ctx context.Context, archive,
 	for _, dir := range []string{p.runnerDir, p.home, p.temp, filepath.Join(p.runnerDir, "bin")} {
 		chain, e := ownerTrustedWindowsOpenChain(dir)
 		if e != nil {
-			return fail()
+			return fail(404)
 		}
 		p.held = append(p.held, chain...)
 		if len(chain) == 0 || !ownerTrustedWindowsPrivateACL(chain[len(chain)-1], owner, false) {
-			return fail()
+			return fail(408)
 		}
 	}
 	listener := filepath.Join(p.runnerDir, "bin", "Runner.Listener.exe")
 	p.listener, e = ownerTrustedWindowsOpenRelative(p.held[len(p.held)-1], filepath.Base(listener), listener, false)
 	if e != nil {
-		return fail()
+		return fail(414)
 	}
 	if !ownerTrustedWindowsPrivateACL(p.listener, owner, false) {
-		return fail()
+		return fail(417)
 	}
 	hash := sha256.New()
 	n, e := io.Copy(hash, io.LimitReader(ownerTrustedWindowsZIPReader{ctx, p.listener}, ownerTrustedWindowsZIPMaxBytes+1))
 	if e != nil || n <= 0 || n > ownerTrustedWindowsZIPMaxBytes || hex.EncodeToString(hash.Sum(nil)) != id.listenerDigest {
-		return fail()
+		return fail(422)
 	}
 	image, e := pe.NewFile(p.listener)
 	if e != nil {
-		return fail()
+		return fail(426)
 	}
 	if image.Machine != pe.IMAGE_FILE_MACHINE_AMD64 || image.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 || image.Characteristics&pe.IMAGE_FILE_DLL != 0 {
 		_ = image.Close()
-		return fail()
+		return fail(430)
 	}
 	optional, ok := image.OptionalHeader.(*pe.OptionalHeader64)
 	text := image.Section(".text")
 	valid := ok && text != nil && optional.AddressOfEntryPoint >= text.VirtualAddress && uint64(optional.AddressOfEntryPoint) < uint64(text.VirtualAddress)+uint64(text.VirtualSize)
 	if image.Close() != nil || !valid || ctx.Err() != nil {
-		return fail()
+		return fail(436)
 	}
 	p.listenerDigest = id.listenerDigest
 	return p, nil
