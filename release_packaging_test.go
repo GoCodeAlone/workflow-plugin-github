@@ -157,10 +157,21 @@ func testGitHubCLIReleaseArchives(t *testing.T, linuxAMD64Only bool) {
 		}
 		checkReleaseArchiveVCS(t, path, revision, []string{"github" + ext})
 		providerBinaries := []string{"workflow-plugin-github" + ext, "github-runner-provider" + ext}
-		if strings.HasPrefix(platform, "linux-") || platform == "darwin-arm64" {
-			providerBinaries = append(providerBinaries, "github-actions-runner-job")
+		switch platform {
+		case "linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64":
+			providerBinaries = append(providerBinaries, "github-actions-runner-job"+ext)
 		}
-		checkReleaseArchiveVCS(t, filepath.Join(dir, "dist", "workflow-plugin-github-"+platform+".tar.gz"), revision, providerBinaries)
+		providerArchive := filepath.Join(dir, "dist", "workflow-plugin-github-"+platform+".tar.gz")
+		checkReleaseArchiveVCS(t, providerArchive, revision, providerBinaries)
+		if platform == "darwin-arm64" || platform == "windows-amd64" {
+			// Use the same exact Mach-O/PE and complete provider archive
+			// inventory verifier as the release workflow.
+			verify := exec.CommandContext(ctx, "go", "run", "-mod=readonly", "./.github/scripts/verify-release-archive.go", platform, providerArchive, revision)
+			verify.Env = append(os.Environ(), "GOWORK=off")
+			if output, err := verify.CombinedOutput(); err != nil {
+				t.Fatalf("native release archive %s failed verification: %v\n%s", platform, err, output)
+			}
+		}
 		t.Logf("archive=%s", path)
 	}
 	t.Logf("proof_dir=%s", dir)
@@ -413,8 +424,8 @@ func checkReleaseArchiveVCS(t *testing.T, path, revision string, binaries []stri
 			t.Fatal(err)
 		}
 		if !want[header.Name] {
-			if header.Name == "github-actions-runner-job" {
-				t.Fatalf("unexpected runner-job binary in %s", path)
+			if header.Name == "github-actions-runner-job" || header.Name == "github-actions-runner-job.exe" {
+				t.Fatalf("unexpected runner-job binary %q in %s", header.Name, path)
 			}
 			continue
 		}
@@ -752,9 +763,10 @@ func TestReleaseArchiveIncludesGitHubActionsRunnerJob(t *testing.T) {
 			continue
 		}
 		found++
-		if !slices.Equal(build.Goos, []string{"linux", "darwin"}) || !slices.Equal(build.Goarch, []string{"amd64", "arm64"}) ||
-			len(build.Ignore) != 1 || build.Ignore[0].Goos != "darwin" || build.Ignore[0].Goarch != "amd64" {
-			t.Fatal("runner-job release targets must be Linux amd64/arm64 and Darwin arm64 only")
+		if !slices.Equal(build.Goos, []string{"linux", "darwin", "windows"}) || !slices.Equal(build.Goarch, []string{"amd64", "arm64"}) ||
+			len(build.Ignore) != 2 || build.Ignore[0].Goos != "darwin" || build.Ignore[0].Goarch != "amd64" ||
+			build.Ignore[1].Goos != "windows" || build.Ignore[1].Goarch != "arm64" {
+			t.Fatal("runner-job release targets must be exactly Linux amd64/arm64, Darwin arm64 and Windows amd64")
 		}
 	}
 	if found != 1 {
@@ -763,6 +775,70 @@ func TestReleaseArchiveIncludesGitHubActionsRunnerJob(t *testing.T) {
 	archive := listItemWithID(topLevelSection(string(data), "archives:"), "workflow-plugin-github")
 	if !strings.Contains(archive, "allow_different_binary_count: true") {
 		t.Fatal("release archive must explicitly allow the runner job to be absent from unsupported platform archives")
+	}
+
+	requireRunnerJobWorkflowLines(t, ".github/workflows/release.yml", "release",
+		"Verify Darwin ARM64 and Windows AMD64 runner-job archives (post-build)", []string{
+			"source=$(git rev-parse HEAD)",
+			`test "$source" = "$GITHUB_SHA"`,
+			"archive=dist/workflow-plugin-github-darwin-arm64.tar.gz",
+			`GOWORK=off go run ./.github/scripts/verify-release-archive.go darwin-arm64 "$archive" "$source"`,
+			"archive=dist/workflow-plugin-github-windows-amd64.tar.gz",
+			`test -f "$archive"`,
+			`test ! -L "$archive"`,
+			`test "$(realpath -e -- "$archive")" = "$(pwd -P)/$archive"`,
+			`GOWORK=off go run ./.github/scripts/verify-release-archive.go windows-amd64 "$archive" "$source"`,
+		})
+	requireRunnerJobWorkflowLines(t, ".github/workflows/ci.yml", "windows-provider-journal",
+		"Qualify Windows AMD64 owner-trusted runner source and distribution", []string{
+			`$env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE = Join-Path $scratch "actions-runner-win-x64-2.338.2.zip"`,
+			`curl.exe --fail --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 104210683 https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-win-x64-2.338.2.zip --output $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE`,
+			`if ((Get-Item -LiteralPath $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE).Length -ne 104210683 -or (Get-FileHash -LiteralPath $env:OWNER_TRUSTED_WINDOWS_OFFICIAL_ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant() -ne "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc") { throw "Official Windows runner archive identity differs" }`,
+			`"TestOwnerTrustedWindowsOfficialArchiveNative"`,
+			`go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt $package @required`,
+			`$env:GITHUB_WINDOWS_RUNNER_JOB_BINARY = Join-Path $scratch "github-actions-runner-job.exe"`,
+			`$env:GITHUB_WINDOWS_RUNNER_JOB_SOURCE = (git rev-parse HEAD)`,
+			`go build -mod=readonly -trimpath -buildvcs=true -o $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY ./cmd/github-actions-runner-job`,
+			`go test -mod=readonly -count=1 -timeout=3m -json -run '^TestVerifyWindowsAMD64RunnerArchive$' ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | Tee-Object -FilePath $receipt`,
+			`go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt command-line-arguments TestVerifyWindowsAMD64RunnerArchive`,
+		})
+}
+
+func requireRunnerJobWorkflowLines(t *testing.T, path, job, step string, want []string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string
+				Run  string
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, candidate := range workflow.Jobs[job].Steps {
+		if candidate.Name != step {
+			continue
+		}
+		found++
+		next := 0
+		for _, line := range strings.Split(candidate.Run, "\n") {
+			if next < len(want) && strings.TrimSpace(line) == want[next] {
+				next++
+			}
+		}
+		if next != len(want) {
+			t.Fatalf("%s job %s step %q is missing ordered verification line %q", path, job, step, want[next])
+		}
+	}
+	if found != 1 {
+		t.Fatalf("%s job %s must contain exactly one step %q", path, job, step)
 	}
 }
 
@@ -901,6 +977,34 @@ func TestModuleToolchainsHTTP2FixFloors(t *testing.T) {
 	} {
 		if got := moduleToolchainsHaveHTTP2Fix([]byte(tc.module)); got != tc.fixed {
 			t.Errorf("moduleToolchainsHaveHTTP2Fix(%q) = %v, want %v", tc.module, got, tc.fixed)
+		}
+	}
+}
+
+func TestGoModuleLockfilesCanonicalLF(t *testing.T) {
+	attributes, err := os.ReadFile(".gitattributes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(attributes), "\n")
+	for _, want := range []string{"go.mod text eol=lf", "go.sum text eol=lf"} {
+		found := 0
+		for _, line := range lines {
+			if strings.TrimSpace(line) == want {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("Go module metadata must have one canonical LF attribute: %q", want)
+		}
+	}
+	for _, path := range []string{"go.mod", "go.sum", "runnerapi/go.mod"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.ContainsRune(data, '\r') {
+			t.Fatalf("Go module metadata must use canonical LF on every platform: %s", path)
 		}
 	}
 }
