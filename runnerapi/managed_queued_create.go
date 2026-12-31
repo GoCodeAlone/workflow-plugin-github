@@ -163,18 +163,8 @@ func (c *ManagedQueuedCreate) verify(ctx context.Context) (ManagedQueuedVerifica
 	if err != nil {
 		return refuse()
 	}
-	credential, err := c.resolve(ctx, c.binding)
-	if err != nil || credential.binding != c.binding || !strings.EqualFold(credential.organization, c.policy.Organization) || strings.TrimSpace(credential.token) == "" || !time.Now().Before(credential.expires) || credential.scope == nil || !credential.scope.actionsRead || ctx.Err() != nil {
-		return refuse()
-	}
-	wantIDs := make([]int64, 0, len(c.policy.Repositories))
-	for _, r := range c.policy.Repositories {
-		wantIDs = append(wantIDs, r.RepositoryID)
-	}
-	slices.Sort(wantIDs)
-	gotIDs := slices.Clone(credential.scope.repositoryIDs)
-	slices.Sort(gotIDs)
-	if !slices.Equal(wantIDs, gotIDs) {
+	credential, ok := c.resolveManagedGroupCredential(ctx)
+	if !ok {
 		return refuse()
 	}
 	work, cancel := context.WithDeadline(ctx, credential.expires)
@@ -327,6 +317,20 @@ func (c *ManagedQueuedCreate) verifyGroup(ctx context.Context, token string) boo
 
 // The caller must durably acquire a one-use registration attempt first.
 func (c *ManagedQueuedCreate) Create(ctx context.Context) (ApprovedCreateResult, error) {
+	return c.create(ctx, false)
+}
+
+// CreateWithCompatibleCensus is the explicit complete-group create contract.
+// It is one-use with Create on the same facade, and requires a fresh complete
+// selected census after the existing exact target preflight and before the
+// single JIT request. No observation reserves a job or proves assignment.
+// Call only after the trusted canonical caller commits its attempted operation;
+// a refusal does not authorize the caller to replay or settle unknown custody.
+func (c *ManagedQueuedCreate) CreateWithCompatibleCensus(ctx context.Context) (ApprovedCreateResult, error) {
+	return c.create(ctx, true)
+}
+
+func (c *ManagedQueuedCreate) create(ctx context.Context, requireCompleteCensus bool) (ApprovedCreateResult, error) {
 	if c == nil || c.resolve == nil || ctx == nil || ctx.Err() != nil || !c.used.CompareAndSwap(false, true) {
 		return ApprovedCreateResult{}, ErrApprovedCreateRefused
 	}
@@ -339,6 +343,19 @@ func (c *ManagedQueuedCreate) Create(ctx context.Context) (ApprovedCreateResult,
 	compiled := verified.Compiled
 	bounded, expire := context.WithDeadline(work, cred.expires)
 	defer expire()
+	if requireCompleteCensus {
+		scopes, err := c.compatibleCensusScopes(compiled)
+		if err != nil {
+			return ApprovedCreateResult{}, ErrApprovedCreateRefused
+		}
+		census, err := c.censusCompatibleWithCredential(bounded, compiled, scopes, cred)
+		if err != nil || census.Disposition != ManagedCompatibleSelected || census.CompatibleCount != 1 ||
+			census.ScopeCount != len(scopes) || census.PolicyDigest != c.policyDigest || census.RequestDigest != compiled.RequestDigest ||
+			census.ObservedFrom.IsZero() || census.ObservedAt.Before(census.ObservedFrom) ||
+			bounded.Err() != nil || !time.Now().Before(cred.expires) {
+			return ApprovedCreateResult{}, ErrApprovedCreateRefused
+		}
+	}
 	result, err := c.client.GenerateOrgJITConfig(bounded, GitHubRunnerJITConfigRequest{Organization: compiled.Spec.Organization, RunnerName: compiled.Spec.RunnerName, RunnerGroupID: compiled.RunnerGroupID, Labels: slices.Clone(compiled.Spec.Labels)}, cred.token)
 	if err != nil || bounded.Err() != nil || !time.Now().Before(cred.expires) {
 		return ApprovedCreateResult{RunnerID: result.RunnerID, RunnerName: result.RunnerName}, ErrApprovedCreateUnknown
