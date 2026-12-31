@@ -798,6 +798,7 @@ func TestReleaseArchiveIncludesGitHubActionsRunnerJob(t *testing.T) {
 			`go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt $package @required`,
 			`$env:GITHUB_WINDOWS_RUNNER_JOB_BINARY = Join-Path $scratch "github-actions-runner-job.exe"`,
 			`$env:GITHUB_WINDOWS_RUNNER_JOB_SOURCE = (git rev-parse HEAD)`,
+			`if (@(git status --porcelain).Count -ne 0) { throw "Native release build requires a clean source checkout" }`,
 			`go build -mod=readonly -trimpath -buildvcs=true -o $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY ./cmd/github-actions-runner-job`,
 			`go test -mod=readonly -count=1 -timeout=3m -json -run '^TestVerifyWindowsAMD64RunnerArchive$' ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | Tee-Object -FilePath $receipt`,
 			`go run -mod=readonly ./.github/scripts/verify-go-test-receipt $receipt command-line-arguments TestVerifyWindowsAMD64RunnerArchive`,
@@ -987,7 +988,7 @@ func TestGoModuleLockfilesCanonicalLF(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(string(attributes), "\n")
-	for _, want := range []string{"go.mod text eol=lf", "go.sum text eol=lf"} {
+	for _, want := range []string{"* text=auto eol=lf", "go.mod text eol=lf", "go.sum text eol=lf"} {
 		found := 0
 		for _, line := range lines {
 			if strings.TrimSpace(line) == want {
@@ -995,16 +996,16 @@ func TestGoModuleLockfilesCanonicalLF(t *testing.T) {
 			}
 		}
 		if found != 1 {
-			t.Fatalf("Go module metadata must have one canonical LF attribute: %q", want)
+			t.Fatalf("Repository text must have one canonical LF attribute: %q", want)
 		}
 	}
-	for _, path := range []string{"go.mod", "go.sum", "runnerapi/go.mod"} {
+	for _, path := range []string{"go.mod", "go.sum", "runnerapi/go.mod", ".gitattributes", ".github/workflows/ci.yml", ".github/scripts/verify-release-archive.go"} {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if bytes.ContainsRune(data, '\r') {
-			t.Fatalf("Go module metadata must use canonical LF on every platform: %s", path)
+			t.Fatalf("Repository source text must use canonical LF on every platform: %s", path)
 		}
 	}
 }

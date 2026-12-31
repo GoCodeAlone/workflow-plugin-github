@@ -1,3 +1,6 @@
-# Keep Go module metadata canonical across platform checkouts.
+# Canonical text checkouts keep Git VCS build metadata independent of local
+# autocrlf settings. Automatic detection leaves binary payloads unchanged.
+* text=auto eol=lf
+# Module lockfiles are always text.
 go.mod text eol=lf
 go.sum text eol=lf

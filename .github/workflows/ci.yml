@@ -184,6 +184,7 @@ jobs:
             $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY = Join-Path $scratch "github-actions-runner-job.exe"
             $env:GITHUB_WINDOWS_RUNNER_JOB_SOURCE = (git rev-parse HEAD)
             $env:CGO_ENABLED = "0"
+            if (@(git status --porcelain).Count -ne 0) { throw "Native release build requires a clean source checkout" }
             go build -mod=readonly -trimpath -buildvcs=true -o $env:GITHUB_WINDOWS_RUNNER_JOB_BINARY ./cmd/github-actions-runner-job
             $receipt = Join-Path $scratch "archive-verifier.jsonl"
             go test -mod=readonly -count=1 -timeout=3m -json -run '^TestVerifyWindowsAMD64RunnerArchive$' ./.github/scripts/verify-release-archive.go ./.github/scripts/verify-release-archive_test.go | Tee-Object -FilePath $receipt
