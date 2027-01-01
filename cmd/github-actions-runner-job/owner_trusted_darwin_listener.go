@@ -54,7 +54,34 @@ func runOwnerTrustedDarwinRunner(ctx context.Context, startBefore time.Time, run
 }
 
 func ownerTrustedDarwinRunnerCommand(runnerDir, home, temp, trustedPath, listenerDigest, jit string) (*exec.Cmd, error) {
-	if jit == "" || len(jit) > maxAgentConfirmedRecord || strings.ContainsRune(jit, 0) || !managedHex(listenerDigest, 64) || trustedPath == "" {
+	if jit == "" || len(jit) > maxAgentConfirmedRecord || strings.ContainsRune(jit, 0) {
+		return nil, errOwnerTrustedDarwinProcess
+	}
+	cmd, err := ownerTrustedDarwinListenerCommand(runnerDir, home, temp, trustedPath, listenerDigest)
+	if err != nil {
+		return nil, err
+	}
+	// The pinned official Runner.Listener consumes/removes this input variable
+	// before spawning a worker. Keep the credential out of argv, logs and any
+	// ambient environment. This is owner-trusted, not same-UID secret isolation.
+	cmd.Args = []string{cmd.Path, "run"}
+	cmd.Env = append(cmd.Env, "ACTIONS_RUNNER_INPUT_JITCONFIG="+jit)
+	return cmd, nil
+}
+
+func ownerTrustedDarwinProbeCommand(runnerDir, home, temp, trustedPath, listenerDigest string) (*exec.Cmd, error) {
+	cmd, err := ownerTrustedDarwinListenerCommand(runnerDir, home, temp, trustedPath, listenerDigest)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Args = []string{cmd.Path, "--version"}
+	return cmd, nil
+}
+
+// Shared verification of the fixed native executable and owner-bound
+// environment; the two callers select the only two trusted argument forms.
+func ownerTrustedDarwinListenerCommand(runnerDir, home, temp, trustedPath, listenerDigest string) (*exec.Cmd, error) {
+	if !managedHex(listenerDigest, 64) || trustedPath == "" {
 		return nil, errOwnerTrustedDarwinProcess
 	}
 	for _, dir := range filepath.SplitList(trustedPath) {
@@ -77,12 +104,9 @@ func ownerTrustedDarwinRunnerCommand(runnerDir, home, temp, trustedPath, listene
 	if !ownerTrustedDarwinExecutable(listener, listenerDigest) {
 		return nil, errOwnerTrustedDarwinProcess
 	}
-	// The pinned official Runner.Listener consumes/removes this input variable
-	// before spawning a worker. Keep the credential out of argv, logs and any
-	// ambient environment. This is owner-trusted, not same-UID secret isolation.
-	cmd := exec.Command(listener, "run")
+	cmd := exec.Command(listener)
 	cmd.Dir = runnerDir
-	cmd.Env = []string{"HOME=" + home, "TMPDIR=" + temp, "PATH=" + trustedPath, "ACTIONS_RUNNER_INPUT_JITCONFIG=" + jit}
+	cmd.Env = []string{"HOME=" + home, "TMPDIR=" + temp, "PATH=" + trustedPath}
 	return cmd, nil
 }
 
@@ -436,6 +460,8 @@ type ownerTrustedDarwinListenerConfig struct {
 
 type ownerTrustedDarwinListener struct {
 	config       ownerTrustedDarwinListenerConfig
+	probeUsed    atomic.Bool
+	probeReady   atomic.Bool
 	used         atomic.Bool
 	mu           sync.Mutex
 	pending      *ownerTrustedDarwinPendingChild
@@ -457,6 +483,42 @@ func (l *ownerTrustedDarwinListener) retain(result ownerTrustedDarwinProcessResu
 	return result
 }
 
+// Probe the already verified native executable without a JIT before READY.
+// A returned positive result is required; uncertain local custody is retained
+// on the same listener, and no second probe is allowed.
+func (l *ownerTrustedDarwinListener) probe(ctx context.Context) (ownerTrustedDarwinProcessResult, error) {
+	return l.probeObserved(ctx, ownerTrustedDarwinSystemObservations())
+}
+
+func (l *ownerTrustedDarwinListener) probeObserved(ctx context.Context, obs ownerTrustedDarwinObservations) (ownerTrustedDarwinProcessResult, error) {
+	if !l.probeUsed.CompareAndSwap(false, true) || ctx == nil || ctx.Err() != nil {
+		return ownerTrustedDarwinProcessResult{}, errOwnerTrustedDarwinProcess
+	}
+	c := l.config
+	cmd, err := ownerTrustedDarwinProbeCommand(c.RunnerDir, c.Home, c.Temp, c.TrustedPath, c.ListenerDigest)
+	if err != nil {
+		return ownerTrustedDarwinProcessResult{}, errOwnerTrustedDarwinProcess
+	}
+	work, stop := context.WithTimeout(ctx, 5*time.Second)
+	deadline, _ := work.Deadline()
+	result, err := runOwnerTrustedDarwinChildObserved(work, cmd, deadline, obs)
+	inTime := ownerTrustedDarwinProbeInTime(work, deadline, time.Now())
+	stop()
+	result.probe = true
+	l.retain(result)
+	if err != nil || !inTime || ctx.Err() != nil || !result.started || !result.exited || !result.groupEmpty || result.exitCode != 0 || result.pending != nil {
+		return result, errOwnerTrustedDarwinProcess
+	}
+	l.probeReady.Store(true)
+	return result, nil
+}
+
+// A timer's cancellation delivery can lag the actual deadline. Check both
+// the bounded context and the observed monotonic deadline before READY.
+func ownerTrustedDarwinProbeInTime(ctx context.Context, deadline, observed time.Time) bool {
+	return ctx.Err() == nil && observed.Before(deadline)
+}
+
 func (l *ownerTrustedDarwinListener) run(ctx context.Context, raw []byte) (ownerTrustedDarwinProcessResult, error) {
 	c := l.config
 	var refused ownerTrustedDarwinProcessResult
@@ -471,25 +533,10 @@ func (l *ownerTrustedDarwinListener) run(ctx context.Context, raw []byte) (owner
 	if err != nil || launch.componentRef != c.ComponentRef || launch.componentDigest != c.ComponentDigest {
 		return refused, errAgentConfirmedRecord
 	}
-	// Probe the already verified fixed native executable before spending
-	// the JIT. The exact signed runner release, owner and effective PATH
-	// must be independently qualified by the package launcher.
-	probe, err := ownerTrustedDarwinRunnerCommand(c.RunnerDir, c.Home, c.Temp, c.TrustedPath, c.ListenerDigest, launch.encodedJIT)
-	if err != nil {
+	// A handoff alone cannot establish preparation. Preserve the exact JIT
+	// acknowledgement and lease expiry checks immediately before execution.
+	if !l.probeReady.Load() || ctx.Err() != nil || !time.Now().Before(launch.ackDeadline) || !time.Now().Before(launch.expires) {
 		return refused, errOwnerTrustedDarwinProcess
-	}
-	probe.Args = []string{probe.Path, "--version"}
-	probe.Env = probe.Env[:len(probe.Env)-1]
-	probeDeadline := time.Now().Add(5 * time.Second)
-	if launch.ackDeadline.Before(probeDeadline) {
-		probeDeadline = launch.ackDeadline
-	}
-	probeCtx, stopProbe := context.WithDeadline(ctx, probeDeadline)
-	probeResult, err := runOwnerTrustedDarwinChild(probeCtx, probe)
-	stopProbe()
-	probeResult.probe = true
-	if err != nil || ctx.Err() != nil || !time.Now().Before(launch.ackDeadline) || !time.Now().Before(launch.expires) {
-		return l.retain(probeResult), errOwnerTrustedDarwinProcess
 	}
 	deadline := time.Now().Add(time.Duration(launch.request.TimeoutSeconds) * time.Second)
 	if launch.expires.Before(deadline) {

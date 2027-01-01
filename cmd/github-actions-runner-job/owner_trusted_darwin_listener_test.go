@@ -162,6 +162,11 @@ func TestOwnerTrustedDarwinRunnerCommand(t *testing.T) {
 		!slices.Equal(cmd.Env, []string{"HOME=" + home, "TMPDIR=" + temp, "PATH=/usr/bin:/bin", "ACTIONS_RUNNER_INPUT_JITCONFIG=" + fakeJIT}) {
 		t.Fatal("fixed native runner invocation mismatch")
 	}
+	probe, err := ownerTrustedDarwinProbeCommand(runnerDir, home, temp, "/usr/bin:/bin", digest)
+	if err != nil || probe.Path != listener || !slices.Equal(probe.Args, []string{listener, "--version"}) || probe.Dir != runnerDir ||
+		!slices.Equal(probe.Env, []string{"HOME=" + home, "TMPDIR=" + temp, "PATH=/usr/bin:/bin"}) {
+		t.Fatal("credential-free native probe invocation mismatch")
+	}
 	t.Run("digest_mismatch", func(t *testing.T) {
 		if cmd, err := ownerTrustedDarwinRunnerCommand(runnerDir, home, temp, "/usr/bin:/bin", strings.Repeat("0", 64), fakeJIT); cmd != nil || err == nil {
 			t.Fatal("wrong listener custody accepted")
@@ -527,5 +532,22 @@ func TestOwnerTrustedDarwinSignalTerminal(t *testing.T) {
 	clean, _ := retained.pending.settle(cleanup, obs)
 	if !clean.started || !clean.exited || !clean.groupEmpty || clean.pending != nil || cmd.ProcessState == nil {
 		t.Fatalf("actual owned child not settled: stage=%s", clean.custodyStage)
+	}
+}
+
+// Model a delivered timer that has not canceled the context yet: the actual
+// monotonic deadline boundary still refuses a late proof without sleeping.
+func TestOwnerTrustedDarwinProbeDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil || !ownerTrustedDarwinProbeInTime(ctx, deadline, deadline.Add(-time.Nanosecond)) ||
+		ownerTrustedDarwinProbeInTime(ctx, deadline, deadline) ||
+		ownerTrustedDarwinProbeInTime(ctx, deadline, deadline.Add(time.Nanosecond)) {
+		t.Fatal("late or exact-deadline probe admitted before timer delivery")
+	}
+	cancel()
+	if ownerTrustedDarwinProbeInTime(ctx, deadline, deadline.Add(-time.Nanosecond)) {
+		t.Fatal("canceled probe admitted before deadline")
 	}
 }

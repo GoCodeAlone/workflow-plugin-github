@@ -227,9 +227,9 @@ func TestOwnerTrustedDarwinOfficialArchive(t *testing.T) {
 			t.Fatal("official prepared directory custody changed")
 		}
 	}
-	// Exact upstream archive and executable identity, real package entry
-	// preparation/READY and invalid handoff refusal only. No signed Compute
-	// component or real JIT/runner execution is claimed.
+	// Exact upstream archive and executable identity, real credential-free
+	// --version probe before READY, and invalid handoff refusal. No signed
+	// Compute component or actual JIT/job execution is claimed.
 }
 
 func TestOwnerTrustedDarwinOfficialLinkMaterialization(t *testing.T) {

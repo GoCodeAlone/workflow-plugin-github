@@ -299,7 +299,7 @@ jobs:
           while IFS= read -r name; do
             required+=("$name")
           done < .github/scripts/owner-trusted-darwin-test-names.txt
-          test "${#required[@]}" -eq 52
+          test "${#required[@]}" -eq 60
           pkg=github.com/GoCodeAlone/workflow-plugin-github/v2/cmd/github-actions-runner-job
           for mode in ordinary race; do
             flags=()
