@@ -57,6 +57,7 @@ type ownerTrustedDarwinOutput struct {
 }
 
 type ownerTrustedDarwinPrepare func(context.Context, string, string, string, string, string) (*ownerTrustedDarwinListener, error)
+type ownerTrustedDarwinProbe func(*ownerTrustedDarwinListener, context.Context) (ownerTrustedDarwinProcessResult, error)
 
 func runOwnerTrustedDarwinPackageEntry(ctx context.Context, args []string, in, out *os.File) error {
 	// Broken observer pipes must be reported as uncertainty, not terminate
@@ -66,8 +67,14 @@ func runOwnerTrustedDarwinPackageEntry(ctx context.Context, args []string, in, o
 }
 
 func runOwnerTrustedDarwinPackageEntryPrepared(ctx context.Context, args []string, in, out *os.File, prepare ownerTrustedDarwinPrepare) error {
+	return runOwnerTrustedDarwinPackageEntryWithProbe(ctx, args, in, out, prepare, (*ownerTrustedDarwinListener).probe)
+}
+
+// The probe callback is private for actual owned-child observation refusal
+// fixtures. The production entry always invokes the real listener probe.
+func runOwnerTrustedDarwinPackageEntryWithProbe(ctx context.Context, args []string, in, out *os.File, prepare ownerTrustedDarwinPrepare, probe ownerTrustedDarwinProbe) error {
 	c, ok := parseOwnerTrustedDarwinEntry(args)
-	if !ok || ctx == nil || ctx.Err() != nil || prepare == nil {
+	if !ok || ctx == nil || ctx.Err() != nil || prepare == nil || probe == nil {
 		return errAgentConfirmedRecord
 	}
 	input, inputOK := ownerTrustedDarwinPipe(in, unix.O_RDONLY)
@@ -94,22 +101,37 @@ func runOwnerTrustedDarwinPackageEntryPrepared(ctx context.Context, args []strin
 		return errOwnerTrustedDarwinPackage
 	}
 	emit := func(sequence int, phase string, r ownerTrustedDarwinProcessResult) error {
-		record := ownerTrustedDarwinOutput{
-			Contract: ownerTrustedDarwinOutputContract, Sequence: sequence, Phase: phase,
-			ComponentRef: c.componentRef, ComponentDigest: c.componentDigest, Probe: r.probe,
-			Started: r.started, Exited: r.exited, GroupEmpty: r.groupEmpty, ExitCode: r.exitCode,
+		return ownerTrustedDarwinEmit(ctx, output.fd, c, sequence, phase, r)
+	}
+	// Retain the exact listener/command on uncertainty; no new handoff or
+	// start is allowed. Before READY there is no sequence-1 refusal frame:
+	// like Windows, keep local custody until cleanup-only settlement or
+	// owner cancellation, without manufacturing READY/ordinary completion.
+	settle := func(result ownerTrustedDarwinProcessResult, report bool) {
+		for result.pending != nil && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			resolved, _ := listener.reconcile(ctx)
+			if resolved.started && resolved.exited && resolved.groupEmpty && resolved.pending == nil {
+				if report {
+					_ = emit(3, "local_quarantine_settled", resolved)
+				}
+				return
+			}
+			result = resolved
 		}
-		data, err := json.Marshal(record)
-		if err != nil || len(data) > 4095 {
-			return errAgentConfirmedRecord
-		}
-		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		return ownerTrustedDarwinWritePipe(reportCtx, output.fd, append(data, '\n'))
+	}
+	probeResult, probeErr := probe(listener, ctx)
+	if probeErr != nil || !listener.probeReady.Load() || ctx.Err() != nil {
+		settle(probeResult, false)
+		return errOwnerTrustedDarwinProcess
 	}
 	// Only this boundary permits the controller to acquire/acknowledge the
 	// canonical JIT. Nothing reads or spends that credential before READY.
-	if err := emit(1, "prepared", ownerTrustedDarwinProcessResult{exitCode: -1}); err != nil {
+	if err := emit(1, "prepared", ownerTrustedDarwinProcessResult{exitCode: -1}); err != nil || ctx.Err() != nil {
 		return errAgentConfirmedRecord
 	}
 	handoffCtx, stopHandoff := context.WithTimeout(ctx, 2*time.Minute)
@@ -137,28 +159,40 @@ func runOwnerTrustedDarwinPackageEntryPrepared(ctx context.Context, args []strin
 		}
 		return nil
 	}
-	// A returned error alone would drop the live process owner on os.Exit.
-	// Keep this exact listener and retained command reachable; no new
-	// handoff/read/start is allowed. The controller must durably quarantine
-	// this attempt before signalling this process, including lost output.
-	// A terminal-unconfirmed Wait stays unconfirmed: no further signal or
-	// numeric identity action occurs. Cleanup-only local observations may
-	// settle the same previously unreaped group; never infer GitHub removal.
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return errOwnerTrustedDarwinProcess
-		case <-time.After(time.Second):
-		}
-		resolved, _ := listener.reconcile(ctx)
-		if resolved.started && resolved.exited && resolved.groupEmpty && resolved.pending == nil {
-			_ = emit(3, "local_quarantine_settled", resolved)
-			return errOwnerTrustedDarwinProcess
-		}
-	}
-	// Cancellation is not cleanup. The separately owning controller's
-	// durable attempt quarantine remains required; no local success emitted.
+	// A returned error alone would drop the still-owned child. Retain and
+	// observe that same local custody; this is never GitHub removal or
+	// authority to release the attempt. Cancellation is not cleanup.
+	settle(result, true)
 	return errOwnerTrustedDarwinProcess
+}
+
+// READY is a live observation, not a terminal cleanup report. The parent
+// cancellation remains authoritative during its bounded publication. A
+// concurrent cancellation after a write can still leave bytes on the pipe;
+// the controller must independently recheck its own context/custody.
+func ownerTrustedDarwinEmit(ctx context.Context, fd int, c ownerTrustedDarwinEntryConfig, sequence int, phase string, r ownerTrustedDarwinProcessResult) error {
+	record := ownerTrustedDarwinOutput{
+		Contract: ownerTrustedDarwinOutputContract, Sequence: sequence, Phase: phase,
+		ComponentRef: c.componentRef, ComponentDigest: c.componentDigest, Probe: r.probe,
+		Started: r.started, Exited: r.exited, GroupEmpty: r.groupEmpty, ExitCode: r.exitCode,
+	}
+	data, err := json.Marshal(record)
+	if err != nil || len(data) > 4095 {
+		return errAgentConfirmedRecord
+	}
+	reportParent := ctx
+	if sequence != 1 {
+		reportParent = context.WithoutCancel(ctx)
+	}
+	reportCtx, cancel := context.WithTimeout(reportParent, 5*time.Second)
+	defer cancel()
+	if err := ownerTrustedDarwinWritePipe(reportCtx, fd, append(data, '\n')); err != nil {
+		return err
+	}
+	if sequence == 1 && ctx.Err() != nil {
+		return errAgentConfirmedRecord
+	}
+	return nil
 }
 
 type ownerTrustedDarwinPipeIdentity struct {
@@ -220,6 +254,9 @@ func ownerTrustedDarwinReadPipe(ctx context.Context, fd int) ([]byte, error) {
 		if err := ownerTrustedDarwinPoll(ctx, fd, unix.POLLIN); err != nil {
 			return nil, err
 		}
+		if ctx.Err() != nil {
+			return nil, errAgentConfirmedRecord
+		}
 		n, err := unix.Read(fd, buf[:])
 		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
 			continue
@@ -245,6 +282,9 @@ func ownerTrustedDarwinWritePipe(ctx context.Context, fd int, data []byte) error
 	for len(data) != 0 && ctx.Err() == nil {
 		if err := ownerTrustedDarwinPoll(ctx, fd, unix.POLLOUT); err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return errAgentConfirmedRecord
 		}
 		n, err := unix.Write(fd, data)
 		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
