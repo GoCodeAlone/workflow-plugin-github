@@ -73,7 +73,7 @@ func TestDeploymentCreateExplicitResolvedEnvironment(t *testing.T) {
 					if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Environment != tc.want {
 						t.Fatalf("wrong environment in deployment request: %v", err)
 					}
-					payload, _ := json.Marshal(map[string]any{"id": 7, "environment": body.Environment})
+					payload, _ := json.Marshal(map[string]any{"id": 7, "environment": body.Environment, "ref": "main", "sha": strings.Repeat("a", 40), "url": "https://api.github.com/repos/example/fixture/deployments/7"})
 					return &http.Response{StatusCode: 201, Status: "201 Created", Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(payload))), Request: req}, nil
 				}))
 			}
