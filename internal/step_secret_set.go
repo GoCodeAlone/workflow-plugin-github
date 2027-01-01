@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
 
 	"github.com/google/go-github/v69/github"
 	"golang.org/x/crypto/nacl/box"
@@ -71,18 +73,25 @@ func (s *secretSetStep) Execute(
 	secretName := resolveField(s.config.Name, triggerData, stepOutputs, current)
 	secretValue := os.ExpandEnv(resolveField(s.config.Value, triggerData, stepOutputs, current))
 
-	client := NewSDKClient(token)
+	return setRepositorySecret(ctx, NewSDKClient(token).GH, owner, repo, secretName, secretValue), nil
+}
 
-	// Fetch the repo's public key for secret encryption.
-	pubKey, _, err := client.GH.Actions.GetRepoPublicKey(ctx, owner, repo)
-	if err != nil {
-		return errorResult(fmt.Sprintf("get repo public key: %v", err)), nil
+// setRepositorySecret uses the pinned official client. The explicit client
+// parameter is the existing SDK boundary, not a configurable test endpoint.
+func setRepositorySecret(ctx context.Context, client *github.Client, owner, repo, secretName, secretValue string) *sdk.StepResult {
+	// Fetch the exact repository's public key before encryption.
+	pubKey, response, err := client.Actions.GetRepoPublicKey(ctx, owner, repo)
+	if err != nil || response == nil || response.StatusCode != http.StatusOK || pubKey == nil {
+		return errorResult("get repo public key: request failed")
+	}
+	if strings.TrimSpace(pubKey.GetKeyID()) == "" {
+		return errorResult("get repo public key: missing key identity")
 	}
 
 	// Decode the base64-encoded public key.
-	keyBytes, err := base64.StdEncoding.DecodeString(pubKey.GetKey())
-	if err != nil {
-		return errorResult(fmt.Sprintf("decode public key: %v", err)), nil
+	keyBytes, err := base64.StdEncoding.Strict().DecodeString(pubKey.GetKey())
+	if err != nil || len(keyBytes) != 32 || base64.StdEncoding.EncodeToString(keyBytes) != pubKey.GetKey() {
+		return errorResult("decode public key: invalid repository key")
 	}
 
 	// Encrypt the secret value using libsodium-compatible NaCl box sealing.
@@ -90,17 +99,17 @@ func (s *secretSetStep) Execute(
 	copy(recipientKey[:], keyBytes)
 	encrypted, err := sealWithPublicKey(recipientKey, []byte(secretValue))
 	if err != nil {
-		return errorResult(fmt.Sprintf("encrypt secret: %v", err)), nil
+		return errorResult("encrypt secret: invalid repository key")
 	}
 
 	encryptedBase64 := base64.StdEncoding.EncodeToString(encrypted)
-	_, err = client.GH.Actions.CreateOrUpdateRepoSecret(ctx, owner, repo, &github.EncryptedSecret{
+	response, err = client.Actions.CreateOrUpdateRepoSecret(ctx, owner, repo, &github.EncryptedSecret{
 		Name:           secretName,
 		KeyID:          pubKey.GetKeyID(),
 		EncryptedValue: encryptedBase64,
 	})
-	if err != nil {
-		return errorResult(fmt.Sprintf("set secret: %v", err)), nil
+	if err != nil || response == nil || (response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusNoContent) {
+		return errorResult("set secret outcome unknown: request not confirmed")
 	}
 
 	return &sdk.StepResult{
@@ -110,19 +119,10 @@ func (s *secretSetStep) Execute(
 			"repo":  repo,
 			"set":   true,
 		},
-	}, nil
+	}
 }
 
 // sealWithPublicKey encrypts plaintext using NaCl box anonymous sealing.
 func sealWithPublicKey(recipientPubKey [32]byte, plaintext []byte) ([]byte, error) {
-	ephemeralPub, ephemeralPriv, err := box.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generate ephemeral key: %w", err)
-	}
-	var nonce [24]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, fmt.Errorf("generate nonce: %w", err)
-	}
-	encrypted := box.Seal(ephemeralPub[:], plaintext, &nonce, &recipientPubKey, ephemeralPriv)
-	return encrypted, nil
+	return box.SealAnonymous(nil, plaintext, &recipientPubKey, rand.Reader)
 }
