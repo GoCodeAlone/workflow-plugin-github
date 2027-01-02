@@ -73,13 +73,17 @@ func validQueuedJobTarget(target QueuedJobTarget) bool {
 
 // Both discovery and exact observation validate the same reviewed scope.
 func validQueuedJobScope(repository string, repositoryID, workflowID int64, workflowPath, ref string, labels []string) bool {
+	return validQueuedWorkflowScope(repository, repositoryID, workflowID, workflowPath, ref) && exactRunnerObservationLabels(labels, labels)
+}
+
+// Static reviewed repository/workflow scope is independent of any job or runner.
+func validQueuedWorkflowScope(repository string, repositoryID, workflowID int64, workflowPath, ref string) bool {
 	owner, repo, _, err := parseRepository(repository)
 	return !(err != nil || repository != owner+"/"+repo || !approvedOrganization.MatchString(owner) ||
 		repositoryID <= 0 || workflowID <= 0 || !validQueuedBranchRef(ref) ||
 		!strings.HasPrefix(workflowPath, ".github/workflows/") || path.Clean(workflowPath) != workflowPath ||
 		strings.ContainsAny(workflowPath, "\\\x00\r\n\t?#@") ||
-		(!strings.HasSuffix(workflowPath, ".yml") && !strings.HasSuffix(workflowPath, ".yaml")) ||
-		!exactRunnerObservationLabels(labels, labels))
+		(!strings.HasSuffix(workflowPath, ".yml") && !strings.HasSuffix(workflowPath, ".yaml")))
 }
 
 // Keep this ordinary branch validation separate from the approved-head pilot's

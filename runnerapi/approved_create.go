@@ -44,6 +44,7 @@ type installationCredentialScope struct {
 	contentsRead  bool
 	runnersRead   bool
 	runnersWrite  bool
+	allGrantsRead bool // only the exact approved installation exchange establishes this
 }
 
 func NewInstallationCredential(
