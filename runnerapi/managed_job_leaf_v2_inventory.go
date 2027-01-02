@@ -73,7 +73,7 @@ func observeManagedJobLeafV2Inventory(ctx context.Context, raw []byte, policy Ma
 	if !ok {
 		return fail(ErrQueuedDemandUncertain)
 	}
-	owner, _, _, _ := parseRepository(p.Repository)
+	owner, repositoryName, _, _ := parseRepository(p.Repository)
 	validCredential := func() bool {
 		return managedJobLeafV2CredentialValid(credential, p, owner) && credential.scope.runnersRead
 	}
@@ -106,7 +106,8 @@ func observeManagedJobLeafV2Inventory(ctx context.Context, raw []byte, policy Ma
 	get := func(path, key string, visible bool) ([]json.RawMessage, error) {
 		query := url.Values{"per_page": page["per_page"], "page": page["page"]}
 		if visible {
-			query.Set("visible_to_repository", p.Repository)
+			// The organization-scoped filter takes the repository name, not owner/name.
+			query.Set("visible_to_repository", repositoryName)
 		}
 		data, err := readStrictGitHubObservation(work, client, base+path+"?"+query.Encode(), credential.token)
 		if err != nil {
@@ -207,10 +208,13 @@ func observeManagedJobLeafV2Inventory(ctx context.Context, raw []byte, policy Ma
 
 func decodeV2InventoryGroups(rows []json.RawMessage) (map[int64]v2InventoryGroup, error) {
 	out := make(map[int64]v2InventoryGroup, len(rows))
-	names := map[string]bool{}
+	// Names are unique within their scope. The API can legitimately
+	// return both local and enterprise-inherited Default rows; their IDs
+	// and inherited flags remain distinct. Nondefault ambiguity is refused.
+	names := map[string]map[bool]bool{}
 	for _, row := range rows {
 		var g v2InventoryGroup
-		if _, err := runnerObservationObject(row, "id", "name", "visibility", "allows_public_repositories", "restricted_to_workflows", "selected_workflows", "default", "inherited"); err != nil || json.Unmarshal(row, &g) != nil || g.ID <= 0 || !validV2InventoryName(g.Name, 100) || g.Public == nil || g.Restricted == nil || g.Default == nil || g.Inherited == nil || *g.Inherited || g.Selected == nil || len(g.Selected) > 100 {
+		if _, err := runnerObservationObject(row, "id", "name", "visibility", "allows_public_repositories", "restricted_to_workflows", "selected_workflows", "default", "inherited"); err != nil || json.Unmarshal(row, &g) != nil || g.ID <= 0 || !validV2InventoryName(g.Name, 100) || g.Public == nil || g.Restricted == nil || g.Default == nil || g.Inherited == nil || g.Selected == nil || len(g.Selected) > 100 {
 			return nil, ErrQueuedDemandUncertain
 		}
 		switch g.Visibility {
@@ -230,11 +234,24 @@ func decodeV2InventoryGroups(rows []json.RawMessage) (map[int64]v2InventoryGroup
 		}
 		slices.Sort(g.Selected)
 		key := runnerObservationLabelKey(g.Name)
-		if _, ok := out[g.ID]; ok || names[key] {
+		if _, ok := out[g.ID]; ok {
 			return nil, ErrQueuedDemandUncertain
 		}
+		scopes := names[key]
+		if scopes == nil {
+			scopes = map[bool]bool{}
+			names[key] = scopes
+		}
+		if _, exists := scopes[*g.Inherited]; exists {
+			return nil, ErrQueuedDemandUncertain
+		}
+		for _, otherDefault := range scopes {
+			if key != runnerObservationLabelKey("Default") || !*g.Default || !otherDefault {
+				return nil, ErrQueuedDemandUncertain
+			}
+		}
 		out[g.ID] = g
-		names[key] = true
+		scopes[*g.Inherited] = *g.Default
 	}
 	return out, nil
 }
@@ -265,15 +282,23 @@ func decodeV2InventoryRunners(rows []json.RawMessage) (map[int64]v2InventoryRunn
 		seen := map[string]bool{}
 		seenIDs := map[int64]bool{}
 		for i, l := range r.Labels {
-			if _, err := runnerObservationObject(labelRows[i], "id", "name", "type"); err != nil || l.ID <= 0 || !validV2InventoryName(l.Name, 100) || (l.Type != "read-only" && l.Type != "custom") {
+			fields, err := runnerObservationObject(labelRows[i], "id", "name", "type")
+			var id *int64
+			if err != nil || json.Unmarshal(fields["id"], &id) != nil || id == nil || *id != l.ID || l.ID < 0 || !validV2InventoryName(l.Name, 100) || (l.Type != "read-only" && l.Type != "custom") {
 				return nil, ErrQueuedDemandUncertain
 			}
+			// GitHub can report an explicitly unavailable label ID as zero
+			// for both read-only and custom labels. Names (case-insensitive)
+			// and types still identify the label in this read-only inventory.
+			// Never fabricate an ID or accept a repeated positive ID.
 			key := runnerObservationLabelKey(l.Name)
-			if seen[key] || seenIDs[l.ID] {
+			if seen[key] || (l.ID > 0 && seenIDs[l.ID]) {
 				return nil, ErrQueuedDemandUncertain
 			}
 			seen[key] = true
-			seenIDs[l.ID] = true
+			if l.ID > 0 {
+				seenIDs[l.ID] = true
+			}
 		}
 		slices.SortFunc(r.Labels, func(a, b v2InventoryLabel) int {
 			return strings.Compare(runnerObservationLabelKey(a.Name), runnerObservationLabelKey(b.Name))

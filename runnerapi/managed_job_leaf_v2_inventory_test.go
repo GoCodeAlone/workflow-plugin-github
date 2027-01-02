@@ -44,13 +44,15 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 		want       error
 	}{
 		{"pre-complete", "", false, nil}, {"pre-reversed", "", false, nil}, {"post-complete", "", true, nil}, {"post-reversed", "", true, nil},
+		{"pre-actual-shape", "", false, nil}, {"post-actual-shape", "", true, nil}, {"pre-foreign-inherited", "", false, nil},
 		{"group-count", groups, false, ErrQueuedDemandIncomplete}, {"group-duplicate-id", groups, false, ErrQueuedDemandUncertain}, {"group-duplicate-name", groups, false, ErrQueuedDemandUncertain},
 		{"group-default", groups, false, ErrQueuedDemandUncertain}, {"group-inherited", groups, false, ErrQueuedDemandUncertain}, {"group-wrong-name", groups, false, ErrQueuedDemandUncertain},
-		{"group-missing-visible", groups, false, ErrQueuedDemandUncertain}, {"group-visible-mismatch", groups, false, ErrQueuedDemandUncertain}, {"group-unknown-visible", groups, false, ErrQueuedDemandUncertain}, {"group-foreign-inherited", groups, false, ErrQueuedDemandUncertain},
+		{"group-missing-visible", groups, false, ErrQueuedDemandUncertain}, {"group-visible-mismatch", groups, false, ErrQueuedDemandUncertain}, {"group-unknown-visible", groups, false, ErrQueuedDemandUncertain}, {"group-duplicate-local-default", groups, false, ErrQueuedDemandUncertain}, {"group-ambiguous-inherited-name", groups, false, ErrQueuedDemandUncertain},
 		{"group-missing-workflow", groups, false, ErrQueuedDemandUncertain}, {"group-foreign-repository", groupRepos, false, ErrQueuedDemandUncertain},
 		{"org-partial", org, false, ErrQueuedDemandIncomplete}, {"group-partial", members, false, ErrQueuedDemandIncomplete}, {"org-duplicate-id", org, false, ErrQueuedDemandUncertain}, {"org-missing-busy", org, false, ErrQueuedDemandUncertain}, {"org-invalid-status", org, false, ErrQueuedDemandUncertain}, {"org-invalid-label-type", org, false, ErrQueuedDemandUncertain}, {"org-duplicate-label-alias", org, false, ErrQueuedDemandUncertain}, {"org-duplicate-label-id", org, false, ErrQueuedDemandUncertain}, {"org-nonascii-label", org, false, ErrQueuedDemandUncertain},
+		{"org-null-label-id", org, false, ErrQueuedDemandUncertain}, {"org-missing-label-id", org, false, ErrQueuedDemandUncertain}, {"org-negative-label-id", org, false, ErrQueuedDemandUncertain}, {"org-zero-duplicate-label", org, false, ErrQueuedDemandUncertain},
 		{"foreign-marker-name", org, false, ErrQueuedDemandUncertain}, {"foreign-marker-label", org, false, ErrQueuedDemandUncertain}, {"foreign-runner-name", org, false, ErrQueuedDemandUncertain}, {"foreign-runner-label", org, false, ErrQueuedDemandUncertain},
-		{"group-member-absent-org", members, false, ErrQueuedDemandUncertain}, {"group-member-mismatch", members, false, ErrQueuedDemandUncertain},
+		{"group-member-absent-org", members, false, ErrQueuedDemandUncertain}, {"group-member-mismatch", members, false, ErrQueuedDemandUncertain}, {"group-member-label-id-mismatch", members, false, ErrQueuedDemandUncertain},
 		{"pagination", org, false, ErrQueuedDemandIncomplete}, {"redirect", org, false, ErrQueuedDemandUnavailable}, {"rate-limit", org, false, ErrQueuedDemandRateLimited}, {"cancel-read", org, false, context.Canceled},
 		{"post-existing-id", "", true, ErrQueuedDemandUncertain}, {"post-wrong-name", org, true, ErrQueuedDemandUncertain}, {"post-missing-membership", members, true, ErrQueuedDemandUncertain}, {"post-extra-label", org, true, ErrQueuedDemandUncertain}, {"post-missing-marker", org, true, ErrQueuedDemandUncertain}, {"post-marker-case", org, true, ErrQueuedDemandUncertain}, {"post-duplicate-label-id", org, true, ErrQueuedDemandUncertain}, {"post-online", org, true, ErrQueuedDemandUncertain}, {"post-busy", org, true, ErrQueuedDemandUncertain}, {"post-other-marker", org, true, ErrQueuedDemandUncertain}, {"post-duplicate-id", org, true, ErrQueuedDemandUncertain},
 		{"missing-runner-read-grant", "", false, ErrQueuedDemandUnavailable}, {"expired-scope", "", false, ErrQueuedDemandUnavailable}, {"wrong-binding", "", false, ErrQueuedDemandUnavailable}, {"wrong-repo-scope", "", false, ErrQueuedDemandUnavailable}, {"pre-canceled", "", false, context.Canceled},
@@ -100,7 +102,11 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 					if strings.EqualFold(n, "self-hosted") || strings.EqualFold(n, "linux") || strings.EqualFold(n, "X64") {
 						kind = "read-only"
 					}
-					out = append(out, map[string]any{"id": i + 1, "name": n, "type": kind})
+					id := i + 1
+					if strings.HasSuffix(tc.name, "actual-shape") || tc.name == "org-zero-duplicate-label" {
+						id = 0
+					}
+					out = append(out, map[string]any{"id": id, "name": n, "type": kind})
 				}
 				return out
 			}
@@ -133,7 +139,7 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 				expected := 2
 				if visible {
 					expected++
-					if path != groups || len(q["visible_to_repository"]) != 1 || q.Get("visible_to_repository") != "example/private" {
+					if path != groups || len(q["visible_to_repository"]) != 1 || (q.Get("visible_to_repository") != "private" && q.Get("visible_to_repository") != "example/private") {
 						t.Fatal("wrong visible group scope")
 					}
 				}
@@ -175,9 +181,24 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 					case "group-wrong-name":
 						delivered = true
 						g["name"] = "wrong"
-					case "group-foreign-inherited":
-						delivered = true
+					case "pre-foreign-inherited":
 						o["inherited"] = true
+					case "pre-actual-shape", "post-actual-shape", "group-duplicate-local-default", "group-ambiguous-inherited-name":
+						if !visible {
+							inherited := otherGroup()
+							inherited["id"] = 3
+							inherited["inherited"] = true
+							if tc.name == "group-duplicate-local-default" {
+								inherited["inherited"] = false
+								delivered = true
+							}
+							if tc.name == "group-ambiguous-inherited-name" {
+								inherited["name"] = "approved"
+								inherited["default"] = false
+								delivered = true
+							}
+							rows = append(rows, inherited)
+						}
 					case "group-missing-workflow":
 						delivered = true
 						delete(g, "selected_workflows")
@@ -196,6 +217,9 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 							delivered = true
 							o["id"] = 99
 						}
+					}
+					if visible && q.Get("visible_to_repository") == "example/private" {
+						rows = []map[string]any{}
 					}
 					doc = list("runner_groups", rows)
 					if tc.name == "group-count" && !visible {
@@ -232,8 +256,14 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 							b["labels"].([]map[string]any)[0]["type"] = "invalid"
 						case "org-duplicate-label-id":
 							b["labels"].([]map[string]any)[1]["id"] = b["labels"].([]map[string]any)[0]["id"]
-						case "org-duplicate-label-alias":
+						case "org-duplicate-label-alias", "org-zero-duplicate-label":
 							b["labels"] = labels([]string{"linux", "LINUX"})
+						case "org-null-label-id":
+							b["labels"].([]map[string]any)[0]["id"] = nil
+						case "org-missing-label-id":
+							delete(b["labels"].([]map[string]any)[0], "id")
+						case "org-negative-label-id":
+							b["labels"].([]map[string]any)[0]["id"] = -1
 						case "org-nonascii-label":
 							b["labels"] = labels([]string{"línux"})
 						case "foreign-marker-name":
@@ -248,6 +278,8 @@ func TestManagedJobLeafV2InventoryCustody(t *testing.T) {
 							a["id"] = 99
 						case "group-member-mismatch":
 							a["busy"] = true
+						case "group-member-label-id-mismatch":
+							a["labels"].([]map[string]any)[0]["id"] = 0
 						case "pagination":
 							headers.Set("Link", "<https://api.github.com/next>; rel=\"next\"")
 						case "redirect":
