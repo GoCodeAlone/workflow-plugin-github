@@ -322,7 +322,7 @@ func TestManagedJobLeafV2CreateFacadeProspective(t *testing.T) {
 							if q.Get("visible_to_repository") != "" {
 								key += "?visible"
 							}
-							if q.Get("per_page") != "100" || q.Get("page") != "1" || len(q["per_page"]) != 1 || len(q["page"]) != 1 || (key == groupList+"?visible" && (len(q) != 3 || len(q["visible_to_repository"]) != 1 || !strings.EqualFold(q.Get("visible_to_repository"), policy.Repository))) || (key != groupList+"?visible" && len(q) != 2) {
+							if q.Get("per_page") != "100" || q.Get("page") != "1" || len(q["per_page"]) != 1 || len(q["page"]) != 1 || (key == groupList+"?visible" && (len(q) != 3 || len(q["visible_to_repository"]) != 1 || q.Get("visible_to_repository") != "private")) || (key != groupList+"?visible" && len(q) != 2) {
 								t.Error("incorrect complete inventory query")
 								return nil, errors.New("synthetic transport assertion failed")
 							}

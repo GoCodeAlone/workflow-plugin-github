@@ -16,7 +16,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 	const members = groupPath + "/50/runners"
 	const repos = groupPath + "/50/repositories"
 	binding := InstallationBinding{AppID: 1, AccountID: 2, InstallationID: 3, Generation: 1, CredentialRef: "fixture"}
-	for _, name := range []string{"empty-positive", "unrelated-runner-positive", "org-name-alias", "org-label-alias",
+	for _, name := range []string{"empty-positive", "unrelated-runner-positive", "actual-shaped-positive", "actual-shaped-alias", "duplicate-local-default", "ambiguous-inherited-name", "zero-label-null", "zero-label-negative", "zero-label-missing", "org-name-alias", "org-label-alias",
 		"group-member", "partial-org", "partial-group", "missing-visible", "wrong-group", "wrong-workflow", "wrong-repository",
 		"default-group", "inherited-group", "duplicate-runner", "pagination", "redirect", "rate-limit", "cancel",
 		"wrong-credential-binding", "wrong-repository-scope", "write-credential", "unproved-readonly", "duplicate-alias", "missing-alias-list"} {
@@ -101,7 +101,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					want := 2
 					if calls == 4 {
 						want++
-						if q.Get("visible_to_repository") != "example/private" || len(q["visible_to_repository"]) != 1 {
+						if len(q["visible_to_repository"]) != 1 || (q.Get("visible_to_repository") != "private" && q.Get("visible_to_repository") != "example/private") {
 							t.Fatal("wrong visible scope")
 						}
 					}
@@ -123,7 +123,29 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					body = wf
 				case 3, 4:
 					rows := []map[string]any{group()}
-					if name == "missing-visible" && calls == 4 {
+					// GitHub organization group census may contain both the
+					// local and inherited enterprise Default. A filtered
+					// repository view may only expose the local Default.
+					local := map[string]any{"id": 1, "name": "Default", "visibility": "all", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []string{}, "default": true, "inherited": false}
+					inherited := map[string]any{"id": 3, "name": "Default", "visibility": "all", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []string{}, "default": true, "inherited": true}
+					switch name {
+					case "actual-shaped-positive", "actual-shaped-alias", "duplicate-local-default", "ambiguous-inherited-name":
+						rows = append(rows, local)
+						if calls == 3 {
+							if name == "duplicate-local-default" {
+								inherited["inherited"] = false
+							}
+							if name == "ambiguous-inherited-name" {
+								inherited["name"] = "approved"
+								inherited["default"] = false
+							}
+							rows = append(rows, inherited)
+						}
+					}
+					// Reproduce the observed provider contract: a full
+					// owner/name filter gives an empty HTTP 200, not the
+					// allowed group. Only the repo name returns the scope.
+					if calls == 4 && (name == "missing-visible" || q.Get("visible_to_repository") == "example/private") {
 						rows = nil
 					}
 					body = page("runner_groups", rows)
@@ -134,6 +156,27 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					switch name {
 					case "unrelated-runner-positive", "group-member":
 						rows = append(rows, runner(11, "other", "other"))
+					case "actual-shaped-positive", "actual-shaped-alias", "zero-label-null", "zero-label-negative", "zero-label-missing":
+						// Provider returns explicit zero for both default and
+						// custom label IDs. Names/types remain distinct.
+						for i := 0; i < 5; i++ {
+							r := runner(int64(20+i), "runner-"+string(rune('a'+i)), "other")
+							labels := []map[string]any{{"id": 0, "name": "self-hosted", "type": "read-only"}, {"id": 0, "name": "X64", "type": "read-only"}, {"id": 0, "name": "unrelated", "type": "custom"}}
+							if i == 0 {
+								switch name {
+								case "actual-shaped-alias":
+									labels[2]["name"] = "OLD-MARKER"
+								case "zero-label-null":
+									labels[1]["id"] = nil
+								case "zero-label-negative":
+									labels[1]["id"] = -1
+								case "zero-label-missing":
+									delete(labels[1], "id")
+								}
+							}
+							r["labels"] = labels
+							rows = append(rows, r)
+						}
 					case "org-name-alias":
 						rows = append(rows, runner(11, "OLD-RUNNER", "other"))
 					case "org-label-alias":
@@ -177,7 +220,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(string(data))), ContentLength: int64(len(data))}, nil
 			})
 			got, err := ObserveRunnerGroupNonoccupancy(ctx, binding, scope, resolve, transport)
-			positive := name == "empty-positive" || name == "unrelated-runner-positive"
+			positive := name == "empty-positive" || name == "unrelated-runner-positive" || name == "actual-shaped-positive"
 			if positive {
 				if err != nil || len(got.ScopeSHA256) != 64 || got.ObservedFrom.IsZero() || got.ObservedAt.Before(got.ObservedFrom) ||
 					calls != len(expectedRequests) || resolverCalls != 1 {

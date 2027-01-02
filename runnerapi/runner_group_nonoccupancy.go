@@ -94,7 +94,8 @@ func ObserveRunnerGroupNonoccupancy(ctx context.Context, binding InstallationBin
 	get := func(path, key string, visible bool) ([]json.RawMessage, error) {
 		query := url.Values{"per_page": {"100"}, "page": {"1"}}
 		if visible {
-			query.Set("visible_to_repository", scope.Repository)
+			// The organization-scoped filter takes the repository name, not owner/name.
+			query.Set("visible_to_repository", repositoryName)
 		}
 		data, err := readStrictGitHubObservation(work, client, base+path+"?"+query.Encode(), credential.token)
 		if err != nil {

@@ -69,6 +69,9 @@ func TestManagedJobLeafV2SameLiveInventoryCustody(t *testing.T) {
 				q := req.URL.Query()
 				key := req.URL.Path
 				if q.Get("visible_to_repository") != "" {
+					if req.URL.Path != groups || q.Get("visible_to_repository") != "private" || len(q["visible_to_repository"]) != 1 {
+						t.Fatal("repository visibility filter must be the organization-scoped repository name")
+					}
 					key += "?visible"
 				}
 				reads[key]++
