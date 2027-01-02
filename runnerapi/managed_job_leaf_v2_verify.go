@@ -67,7 +67,11 @@ func VerifyManagedJobLeafV2(ctx context.Context, raw []byte, policy ManagedJobLe
 }
 
 func managedJobLeafV2CredentialValid(c InstallationCredential, p ManagedJobLeafV2Policy, owner string) bool {
-	return c.binding == p.Binding && strings.EqualFold(c.organization, owner) && strings.TrimSpace(c.token) != "" && time.Now().Before(c.expires) && c.scope != nil && c.scope.actionsRead && c.scope.contentsRead && slices.Equal(c.scope.repositoryIDs, []int64{p.RepositoryID})
+	return singleRepositoryObservationCredential(c, p.Binding, owner, p.RepositoryID)
+}
+
+func singleRepositoryObservationCredential(c InstallationCredential, binding InstallationBinding, owner string, repositoryID int64) bool {
+	return c.binding == binding && strings.EqualFold(c.organization, owner) && strings.TrimSpace(c.token) != "" && time.Now().Before(c.expires) && c.scope != nil && c.scope.actionsRead && c.scope.contentsRead && slices.Equal(c.scope.repositoryIDs, []int64{repositoryID})
 }
 
 func freezeManagedJobLeafV2Policy(p ManagedJobLeafV2Policy, c ManagedQueuedWorkflowV2) (ManagedJobLeafV2Policy, string, bool) {
@@ -410,14 +414,7 @@ func (v *managedJobLeafV2Reader) verifyAuthority(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err = runnerObservationObject(raw, "id", "path", "state"); err != nil {
-		return ErrQueuedDemandUncertain
-	}
-	var wf struct {
-		ID          int64
-		Path, State string
-	}
-	if json.Unmarshal(raw, &wf) != nil || wf.ID != v.policy.WorkflowID || wf.Path != v.policy.Path || wf.State != "active" {
+	if !exactInventoryWorkflow(raw, v.policy.WorkflowID, v.policy.Path) {
 		return ErrQueuedDemandUncertain
 	}
 	raw, err = v.get(ctx, v.group)
@@ -456,6 +453,10 @@ func (v *managedJobLeafV2Reader) verifyAuthority(ctx context.Context) error {
 	return nil
 }
 func (v *managedJobLeafV2Reader) exactRepository(raw []byte) bool {
+	return exactInventoryRepository(raw, v.policy.RepositoryID, v.policy.Repository, v.policy.Binding.AccountID)
+}
+
+func exactInventoryRepository(raw []byte, repositoryID int64, repository string, accountID int64) bool {
 	fields, err := runnerObservationObject(raw, "id", "full_name", "private", "fork", "owner")
 	if err != nil {
 		return false
@@ -469,7 +470,7 @@ func (v *managedJobLeafV2Reader) exactRepository(raw []byte) bool {
 		Private, Fork *bool
 		Owner         struct{ ID int64 }
 	}
-	return json.Unmarshal(raw, &r) == nil && r.ID == v.policy.RepositoryID && strings.EqualFold(r.Name, v.policy.Repository) && r.Private != nil && *r.Private && r.Fork != nil && !*r.Fork && r.Owner.ID == v.policy.Binding.AccountID
+	return json.Unmarshal(raw, &r) == nil && r.ID == repositoryID && strings.EqualFold(r.Name, repository) && r.Private != nil && *r.Private && r.Fork != nil && !*r.Fork && r.Owner.ID == accountID
 }
 func (v *managedJobLeafV2Reader) verifySource(ctx context.Context, head string) ([4]string, error) {
 	raw, err := v.get(ctx, v.base+"/git/commits/"+head)
@@ -576,4 +577,15 @@ func (v *managedJobLeafV2Reader) treeEntry(ctx context.Context, id, name, mode, 
 		return "", ErrQueuedDemandUncertain
 	}
 	return found, nil
+}
+
+func exactInventoryWorkflow(raw []byte, workflowID int64, path string) bool {
+	if _, err := runnerObservationObject(raw, "id", "path", "state"); err != nil {
+		return false
+	}
+	var wf struct {
+		ID          int64
+		Path, State string
+	}
+	return json.Unmarshal(raw, &wf) == nil && wf.ID == workflowID && wf.Path == path && wf.State == "active"
 }

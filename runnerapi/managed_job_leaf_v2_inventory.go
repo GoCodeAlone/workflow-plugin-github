@@ -239,11 +239,15 @@ func decodeV2InventoryGroups(rows []json.RawMessage) (map[int64]v2InventoryGroup
 	return out, nil
 }
 func exactV2InventoryGroup(g v2InventoryGroup, p ManagedJobLeafV2Policy) bool {
-	if g.ID != p.GroupID || g.Name != p.GroupName || g.Visibility != "selected" || *g.Public || !*g.Restricted || *g.Default || *g.Inherited || len(g.Selected) != 1 {
+	return exactSelectedInventoryGroup(g, p.GroupID, p.GroupName, p.Repository, p.Path, p.Ref)
+}
+
+func exactSelectedInventoryGroup(g v2InventoryGroup, groupID int64, groupName, repository, path, ref string) bool {
+	if g.ID != groupID || g.Name != groupName || g.Visibility != "selected" || g.Public == nil || *g.Public || g.Restricted == nil || !*g.Restricted || g.Default == nil || *g.Default || g.Inherited == nil || *g.Inherited || len(g.Selected) != 1 {
 		return false
 	}
 	repo, wf, ok := splitSelectedWorkflow(g.Selected[0])
-	return ok && strings.EqualFold(repo, p.Repository) && ".github/workflows/"+wf == p.Path+"@"+p.Ref
+	return ok && strings.EqualFold(repo, repository) && ".github/workflows/"+wf == path+"@"+ref
 }
 func decodeV2InventoryRunners(rows []json.RawMessage) (map[int64]v2InventoryRunner, error) {
 	out := make(map[int64]v2InventoryRunner, len(rows))
