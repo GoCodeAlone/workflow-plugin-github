@@ -19,7 +19,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 	for _, name := range []string{"empty-positive", "unrelated-runner-positive", "actual-shaped-positive", "actual-shaped-alias", "duplicate-local-default", "ambiguous-inherited-name", "zero-label-null", "zero-label-negative", "zero-label-missing", "org-name-alias", "org-label-alias",
 		"group-member", "partial-org", "partial-group", "missing-visible", "wrong-group", "wrong-workflow", "wrong-repository",
 		"default-group", "inherited-group", "duplicate-runner", "pagination", "redirect", "rate-limit", "cancel",
-		"wrong-credential-binding", "wrong-repository-scope", "write-credential", "unproved-readonly", "duplicate-alias", "missing-alias-list"} {
+		"wrong-credential-binding", "wrong-repository-scope", "write-credential", "unproved-readonly", "duplicate-alias", "missing-alias-list", "default-disabled", "explicit-active", "explicit-active-disabled", "retired-disabled", "retired-active", "retired-unknown", "retired-wrong-path", "retired-wrong-id", "retired-members", "unknown-expected-state"} {
 		t.Run(name, func(t *testing.T) {
 			scope := RunnerGroupNonoccupancyScope{Organization: "example", GroupID: 50, GroupName: "approved",
 				Repository: "example/private", RepositoryID: 10, WorkflowID: 20, WorkflowPath: ".github/workflows/ci.yml",
@@ -39,6 +39,12 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 				scope.RunnerAliases = []string{"old-runner", "OLD-RUNNER"}
 			case "missing-alias-list":
 				scope.RunnerAliases = nil
+			case "explicit-active", "explicit-active-disabled":
+				scope.ExpectedWorkflowState = RunnerGroupWorkflowActive
+			case "retired-disabled", "retired-active", "retired-unknown", "retired-wrong-path", "retired-wrong-id", "retired-members":
+				scope.ExpectedWorkflowState = RunnerGroupWorkflowDisabledManually
+			case "unknown-expected-state":
+				scope.ExpectedWorkflowState = RunnerGroupWorkflowState("disabled_inactivity")
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -117,8 +123,17 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					body = repository()
 				case 2:
 					wf := map[string]any{"id": 20, "path": ".github/workflows/ci.yml", "state": "active"}
-					if name == "wrong-workflow" {
+					switch name {
+					case "default-disabled", "explicit-active-disabled", "retired-disabled", "retired-wrong-path", "retired-wrong-id", "retired-members":
+						wf["state"] = "disabled_manually"
+					case "retired-unknown":
+						wf["state"] = "disabled_inactivity"
+					}
+					if name == "wrong-workflow" || name == "retired-wrong-path" {
 						wf["path"] = ".github/workflows/foreign.yml"
+					}
+					if name == "retired-wrong-id" {
+						wf["id"] = 21
 					}
 					body = wf
 				case 3, 4:
@@ -129,7 +144,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					local := map[string]any{"id": 1, "name": "Default", "visibility": "all", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []string{}, "default": true, "inherited": false}
 					inherited := map[string]any{"id": 3, "name": "Default", "visibility": "all", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []string{}, "default": true, "inherited": true}
 					switch name {
-					case "actual-shaped-positive", "actual-shaped-alias", "duplicate-local-default", "ambiguous-inherited-name":
+					case "actual-shaped-positive", "actual-shaped-alias", "duplicate-local-default", "ambiguous-inherited-name", "retired-disabled":
 						rows = append(rows, local)
 						if calls == 3 {
 							if name == "duplicate-local-default" {
@@ -156,7 +171,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					switch name {
 					case "unrelated-runner-positive", "group-member":
 						rows = append(rows, runner(11, "other", "other"))
-					case "actual-shaped-positive", "actual-shaped-alias", "zero-label-null", "zero-label-negative", "zero-label-missing":
+					case "actual-shaped-positive", "actual-shaped-alias", "zero-label-null", "zero-label-negative", "zero-label-missing", "retired-disabled":
 						// Provider returns explicit zero for both default and
 						// custom label IDs. Names/types remain distinct.
 						for i := 0; i < 5; i++ {
@@ -204,7 +219,7 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 					body = inv
 				case 7:
 					var rows []map[string]any
-					if name == "group-member" {
+					if name == "group-member" || name == "retired-members" {
 						rows = append(rows, runner(11, "other", "other"))
 					}
 					inv := page("runners", rows)
@@ -220,8 +235,19 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(string(data))), ContentLength: int64(len(data))}, nil
 			})
 			got, err := ObserveRunnerGroupNonoccupancy(ctx, binding, scope, resolve, transport)
-			positive := name == "empty-positive" || name == "unrelated-runner-positive" || name == "actual-shaped-positive"
+			positive := name == "empty-positive" || name == "unrelated-runner-positive" || name == "actual-shaped-positive" || name == "explicit-active" || name == "retired-disabled"
 			if positive {
+				// The zero-state digest is the original released v1 scope digest.
+				wantDigest := "be22123b4918d655560f82ba4cc8c6b2691f4d32a15ff33a1258c419210c4e99"
+				switch scope.ExpectedWorkflowState {
+				case RunnerGroupWorkflowActive:
+					wantDigest = "66fee59a9b62d6ee43691a37f29b1c4ca53ff89aff54d67eeaca92edde52e7ab"
+				case RunnerGroupWorkflowDisabledManually:
+					wantDigest = "df21d4e825150002e03fe27d5ba012b8a0dc3ddeb28c4497c323a3831d258877"
+				}
+				if got.ScopeSHA256 != wantDigest {
+					t.Fatal("workflow state was not bound exactly, or legacy digest changed")
+				}
 				if err != nil || len(got.ScopeSHA256) != 64 || got.ObservedFrom.IsZero() || got.ObservedAt.Before(got.ObservedFrom) ||
 					calls != len(expectedRequests) || resolverCalls != 1 {
 					t.Fatalf("complete read-only absence was not established: %v", err)
@@ -229,10 +255,25 @@ func TestRunnerGroupNonoccupancyStrictReadOnly(t *testing.T) {
 			} else if err == nil || got != (RunnerGroupNonoccupancy{}) {
 				t.Fatal("unknown, occupied, or foreign scope accepted")
 			}
+			if name == "unknown-expected-state" && resolverCalls != 0 {
+				t.Fatal("unknown expected workflow state triggered credential resolution")
+			}
 			if (name == "wrong-credential-binding" || name == "wrong-repository-scope" || name == "write-credential" || name == "unproved-readonly" ||
-				name == "duplicate-alias" || name == "missing-alias-list") && calls != 0 {
+				name == "duplicate-alias" || name == "missing-alias-list" || name == "unknown-expected-state") && calls != 0 {
 				t.Fatal("invalid scope triggered provider request")
 			}
 		})
+	}
+}
+
+func TestExactInventoryWorkflowRequiresActiveAdmission(t *testing.T) {
+	for _, state := range []string{"active", "disabled_manually", "disabled_inactivity", "disabled_fork", ""} {
+		raw, err := json.Marshal(map[string]any{"id": 20, "path": ".github/workflows/ci.yml", "state": state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := exactInventoryWorkflow(raw, 20, ".github/workflows/ci.yml"); got != (state == "active") {
+			t.Fatalf("job admission workflow state %q accepted=%v", state, got)
+		}
 	}
 }

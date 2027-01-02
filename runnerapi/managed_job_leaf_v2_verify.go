@@ -580,6 +580,10 @@ func (v *managedJobLeafV2Reader) treeEntry(ctx context.Context, id, name, mode, 
 }
 
 func exactInventoryWorkflow(raw []byte, workflowID int64, path string) bool {
+	return exactInventoryWorkflowState(raw, workflowID, path, RunnerGroupWorkflowActive)
+}
+
+func exactInventoryWorkflowState(raw []byte, workflowID int64, path string, expected RunnerGroupWorkflowState) bool {
 	if _, err := runnerObservationObject(raw, "id", "path", "state"); err != nil {
 		return false
 	}
@@ -587,5 +591,5 @@ func exactInventoryWorkflow(raw []byte, workflowID int64, path string) bool {
 		ID          int64
 		Path, State string
 	}
-	return json.Unmarshal(raw, &wf) == nil && wf.ID == workflowID && wf.Path == path && wf.State == "active"
+	return json.Unmarshal(raw, &wf) == nil && wf.ID == workflowID && wf.Path == path && wf.State == string(expected)
 }

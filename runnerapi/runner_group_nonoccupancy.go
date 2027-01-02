@@ -14,9 +14,20 @@ import (
 	"time"
 )
 
+// RunnerGroupWorkflowState is an independently reviewed exact workflow state
+// for a read-only nonoccupancy observation.
+type RunnerGroupWorkflowState string
+
+const (
+	RunnerGroupWorkflowActive           RunnerGroupWorkflowState = "active"
+	RunnerGroupWorkflowDisabledManually RunnerGroupWorkflowState = "disabled_manually"
+)
+
 // RunnerGroupNonoccupancyScope is independently reviewed owner configuration,
 // not a job, operation, or request-controlled authorization. This observation
 // supports one exact selected private repository/workflow/ref per group.
+// An omitted ExpectedWorkflowState retains the original active requirement.
+// A nonempty expected state is part of the scope digest, not inferred from GitHub.
 type RunnerGroupNonoccupancyScope struct {
 	Organization             string
 	GroupID                  int64
@@ -24,7 +35,8 @@ type RunnerGroupNonoccupancyScope struct {
 	Repository               string
 	RepositoryID, WorkflowID int64
 	WorkflowPath, Ref        string
-	RunnerAliases            []string // exact owner-derived names/labels; explicit empty allowed
+	RunnerAliases            []string                 // exact owner-derived names/labels; explicit empty allowed
+	ExpectedWorkflowState    RunnerGroupWorkflowState `json:",omitempty"`
 }
 
 // RunnerGroupNonoccupancy is local, current provider registry evidence only.
@@ -47,6 +59,13 @@ type RunnerGroupNonoccupancy struct {
 func ObserveRunnerGroupNonoccupancy(ctx context.Context, binding InstallationBinding, scope RunnerGroupNonoccupancyScope, resolve InstallationCredentialResolver, transport http.RoundTripper) (RunnerGroupNonoccupancy, error) {
 	var zero RunnerGroupNonoccupancy
 	refuse := func() (RunnerGroupNonoccupancy, error) { return zero, ErrQueuedDemandUncertain }
+	expectedState := scope.ExpectedWorkflowState
+	if expectedState == "" {
+		expectedState = RunnerGroupWorkflowActive
+	}
+	if expectedState != RunnerGroupWorkflowActive && expectedState != RunnerGroupWorkflowDisabledManually {
+		return refuse()
+	}
 	org, err := parseOrganization(scope.Organization)
 	owner, repositoryName, _, repoErr := parseRepository(scope.Repository)
 	if ctx == nil || ctx.Err() != nil || !binding.valid() || resolve == nil || transport == nil ||
@@ -115,7 +134,7 @@ func ObserveRunnerGroupNonoccupancy(ctx context.Context, binding InstallationBin
 	if err != nil {
 		return zero, err
 	}
-	if !exactInventoryWorkflow(data, scope.WorkflowID, scope.WorkflowPath) {
+	if !exactInventoryWorkflowState(data, scope.WorkflowID, scope.WorkflowPath, expectedState) {
 		return refuse()
 	}
 
